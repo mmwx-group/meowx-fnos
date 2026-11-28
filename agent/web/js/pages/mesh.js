@@ -13,6 +13,34 @@ import { same, stripPeriod, formatBytes } from '../util.js';
 
 // peer_relay 的「ip:port:vni:N」（或 ip:port:N）→ ip:port
 const relayAddr = (v) => String(v ?? '').replace(/(:vni)?:[0-9]+$/, '');
+// 设备名的短名（去掉 MagicDNS 后缀）
+const shortName = (v) => String(v ?? '').replace(/\.$/, '').split('.')[0];
+
+// 「ip:port」/「[ip]:port」→ { ip, port }
+function splitAddr(a) {
+    const m = String(a ?? '').match(/^\[([^\]]+)\]:(\d+)$/) || String(a ?? '').match(/^([^:]+):(\d+)$/);
+    return m ? { ip: m[1].toLowerCase(), port: +m[2] } : null;
+}
+
+// 本机当中继时会话一端的外网地址 → 设备名：地址与端口都对上设备上报的端点的那台，否则 IP 只对上一台的那台；
+// 同一公网 IP 后面不止一台又分不出时不认（显示地址）
+function endpointName(endpoint, peers) {
+    const e = splitAddr(endpoint);
+    if (!e) {
+        return null;
+    }
+    const hits = (port) => peers.filter((p) => (p.addrs ?? []).some((a) => {
+        const x = splitAddr(a);
+        return x?.ip == e.ip && (!port || x.port == e.port);
+    }));
+    const exact = hits(true);
+    if (exact.length == 1) {
+        return shortName(exact[0].name || exact[0].dns_name);
+    }
+    const byIp = hits(false);
+    return byIp.length == 1 ? shortName(byIp[0].name || byIp[0].dns_name) : null;
+}
+
 const linksOf = (paths) => (paths?.paths?.success !== false ? paths?.paths?.links ?? [] : []);
 
 // 一条主控记录的路径文字：direct / peer_relay / derp，没有记录不显示
@@ -21,7 +49,7 @@ function linkPathText(l) {
         return '直连';
     }
     if (l?.path == 'peer_relay') {
-        return l.via?.name ? `经 ${l.via.name} 中继${l.via.owner == 'other' ? '（他人的）' : ''}` : `经设备中继 ${l.via_addr || ''}`;
+        return l.via?.name ? `经 ${l.via.name} 中继${l.via.owner == 'other' ? '（他人的）' : ''}` : '经设备中继';
     }
     if (l?.path == 'derp') {
         return `经中继服务器 ${l.derp?.name || l.derp?.region_code || ''}`;
@@ -29,16 +57,21 @@ function linkPathText(l) {
     return '';
 }
 
-// 本机看到的对端路径：类型以本机实时值为准，中继设备名 / 中继服务器名从主控的 links 补
+// 本机看到的对端路径（类型以本机实时值为准）：中继设备名先用本机认出的（agent 的 peer_relay_via：中继 IP 对上某台设备
+// 上报的公网端点），再用主控 links 的 via.name，都没有只写「经设备中继」（不带 IP）；中继服务器名从主控补，没有就写区域代码。
+// 本机判不出（PeerRelay 为空、没流量）时写「空闲」，不拿主控的旧记录顶上
 function peerPathText(p, paths) {
     if (!p.online) {
         return '离线';
     }
     const links = linksOf(paths);
     if (p.peer_relay) {
+        if (p.peer_relay_via) {
+            return `经 ${shortName(p.peer_relay_via)} 中继`;
+        }
         const addr = relayAddr(p.peer_relay);
-        const l = links.find((x) => x.path == 'peer_relay' && x.via_addr == addr) ?? links.find((x) => x.b?.ip == p.ip && x.path == 'peer_relay');
-        return l?.via?.name ? linkPathText(l) : `经设备中继 ${addr}`;
+        const l = links.find((x) => x.path == 'peer_relay' && x.via_addr == addr) ?? links.find((x) => p.ip && x.b?.ip == p.ip && x.path == 'peer_relay');
+        return l?.via?.name ? linkPathText(l) : '经设备中继';
     }
     if (p.direct) {
         return '直连';
@@ -48,7 +81,7 @@ function peerPathText(p, paths) {
     }
     if (p.relay) {
         const l = links.find((x) => x.path == 'derp' && x.derp?.region_code == p.relay);
-        return l?.derp?.name ? `经中继服务器 ${l.derp.name}` : `经中继 ${p.relay}`;
+        return `经中继服务器 ${l?.derp?.name || p.relay}`;
     }
     return '';
 }
@@ -61,7 +94,7 @@ function agoText(ts) {
 const relayStates = { disabled: '已关闭', pending: '等待本机按新设置开启…', active: '中继中', version_too_old: 'tailscale 版本太旧', error: '出错', offline: '离线' };
 
 // 设备中继一节。paths = GET /mesh/paths（父组件 15 秒一刷）；dr = 主控 status 的 device_relay
-function RelayCard({ dr, paths }) {
+function RelayCard({ dr, paths, peers = [] }) {
     const [info, setInfo] = useState(null);     // GET /mesh/relay
     const [form, setForm] = useState(null);
     const [net, setNet] = useState(undefined);  // netcheck：undefined = 还没查，null = 在查
@@ -159,10 +192,10 @@ function RelayCard({ dr, paths }) {
             ${!mine && local?.sessions?.length > 0 && html`
                 <div class="section-title">正在经本机中继（${local.sessions.length}）</div>
                 <div class="list">${local.sessions.map((x) => html`<div class="item">
-                    <div class="item__main"><div class="item__name mono">${(x.clients ?? []).map((c) => c.endpoint || '?').join(' ↔ ')}</div>
+                    <div class="item__main"><div class="item__name mono">${(x.clients ?? []).map((c) => endpointName(c.endpoint, peers) || c.endpoint || '?').join(' ↔ ')}</div>
                         <div class="item__meta">${formatBytes((x.clients ?? []).reduce((n, c) => n + (c.bytes_tx ?? 0), 0))}</div></div>
                 </div>`)}</div>
-                <p class="hint">主控不可达：显示本机记录的会话（只有外网地址与流量，没有设备名）。</p>`}
+                <p class="hint">主控不可达：显示本机记录的会话，设备名按本机的设备列表对出（对不出的显示地址）。</p>`}
         `}
     <//>`;
 }
@@ -453,7 +486,7 @@ export function Mesh({ active, go }) {
 
         ${loggedIn && html`<${MeshPanel} info=${panelInfo} onReload=${loadPanel} />`}
 
-        ${loggedIn && relayDR?.enabled && s.enabled && v.backend == 'Running' && html`<${RelayCard} dr=${relayDR} paths=${paths} />`}
+        ${loggedIn && relayDR?.enabled && s.enabled && v.backend == 'Running' && html`<${RelayCard} dr=${relayDR} paths=${paths} peers=${peers} />`}
 
         ${loggedIn && s.enabled && v.backend == 'Running' && html`<${Card} title=${`其它设备（${peers.length}）`} i=${2}>
             ${peers.length == 0

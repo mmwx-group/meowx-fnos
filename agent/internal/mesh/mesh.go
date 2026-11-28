@@ -74,6 +74,7 @@ type Manager struct {
 	relayPort  int    // 防火墙放行着的中继端口（0 = 没放行）
 	relayFWErr string // 上次放行 / 撤掉失败的原因，随下一轮 tick 报给主控
 	lastTick   map[string]any
+	caps       relayCaps // 谁是授权给本机的中继（relay_name.go）
 }
 
 func (m *Manager) socket() string { return filepath.Join(m.Dir, "tailscaled.sock") }
@@ -251,7 +252,8 @@ type tsPeer struct {
 	Online       bool
 	Relay        string // DERP 区域代码
 	CurAddr      string
-	PeerRelay    string // 走设备中继时：ip:port:vni:N
+	PeerRelay    string   // 走设备中继时：ip:port:vni:N
+	Addrs        []string // 这台上报的公网端点（ip:port）：认中继设备名、给本机中继会话的两端对名字
 	// 收发字节与最近一次握手（路径上报在内核 tick 里算，这里只给网页显示）
 	RxBytes       int64
 	TxBytes       int64
@@ -591,6 +593,10 @@ type PeerView struct {
 	Routes    []string `json:"routes"`
 	RxBytes   int64    `json:"rx_bytes,omitempty"`
 	TxBytes   int64    `json:"tx_bytes,omitempty"`
+	// 中继设备名：中继 IP 对上本机设备列表里某台上报的公网端点（relay_name.go；认不出为空，网页再用主控的）
+	PeerRelayVia string `json:"peer_relay_via,omitempty"`
+	// 这台上报的公网端点（本机当中继时，网页按它给会话两端对上设备名）
+	Addrs []string `json:"addrs,omitempty"`
 }
 
 type View struct {
@@ -621,8 +627,21 @@ func (m *Manager) View(ctx context.Context) View {
 			p := peerView(st.Self)
 			v.Self = &p
 		}
+		peers := make([]*tsPeer, 0, len(st.Peer))
 		for _, p := range st.Peer {
-			v.Peers = append(v.Peers, peerView(p))
+			if p != nil {
+				peers = append(peers, p)
+			}
+		}
+		// 按名字排：同一个 IP 对上几台时每次认的结果一样
+		sort.Slice(peers, func(i, j int) bool { return peers[i].HostName < peers[j].HostName })
+		isTarget := func(q *tsPeer) bool { return m.isRelayTarget(ctx, q) }
+		for _, p := range peers {
+			pv := peerView(p)
+			if p.PeerRelay != "" {
+				pv.PeerRelayVia = relayViaName(p, peers, isTarget)
+			}
+			v.Peers = append(v.Peers, pv)
 		}
 		sort.Slice(v.Peers, func(i, j int) bool { return v.Peers[i].Name < v.Peers[j].Name })
 	}
@@ -634,7 +653,7 @@ func (m *Manager) View(ctx context.Context) View {
 
 func peerView(p *tsPeer) PeerView {
 	v := PeerView{Name: p.HostName, DNSName: strings.TrimSuffix(p.DNSName, "."), OS: p.OS, Online: p.Online, Relay: p.Relay,
-		Direct: p.CurAddr != "", CurAddr: p.CurAddr, PeerRelay: p.PeerRelay, Active: p.Active, Routes: p.PrimaryRoutes, RxBytes: p.RxBytes, TxBytes: p.TxBytes}
+		Direct: p.CurAddr != "", CurAddr: p.CurAddr, PeerRelay: p.PeerRelay, Active: p.Active, Routes: p.PrimaryRoutes, RxBytes: p.RxBytes, TxBytes: p.TxBytes, Addrs: p.Addrs}
 	if len(p.TailscaleIPs) > 0 {
 		v.IP = p.TailscaleIPs[0]
 	}
