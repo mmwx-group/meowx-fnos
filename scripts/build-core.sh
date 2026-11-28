@@ -3,12 +3,12 @@
 # meowx-core 按 CORE_REF 拉源码（缓存在 .cache/meowx-core，MEOWX_CACHE 可改；开发时可用 MEOWX_CORE_SRC 指向本地检出），有补丁时打上
 # patches/core/*.patch（-p3），tag 同 OpenWrt 版：喵窝用官方 tailscaled，内核不带 tailscale。
 # 以前的补丁 003–006（喵窝入网、GGY 设置存文件、账户订阅挂在订阅域名上）都已并进 meowx-core，现在没有补丁。
-# CORE_REF = meowx-core v0.5.5 = 7f1dd7b（在 62446a0 基础上多：panel mesh view 子命令、订阅域名 sub_base、经 tailscale0 的节点带喵窝小标）。Actions 从 GitHub 拉源码
+# CORE_REF = meowx-core v0.5.6 = 6a69e64（在 v0.5.5 基础上多：panel mesh relay 子命令（喵窝设备中继）、tailscale 状态带中继字段与中继设备名）。Actions 从 GitHub 拉源码
 set -euo pipefail
 GOARCH="${1:?amd64 | arm64}"
 OUT="${2:?输出路径}"
 CORE_REPO="https://github.com/mmwx-group/meowx-core.git"
-CORE_REF="${CORE_REF:-7f1dd7b}"
+CORE_REF="${CORE_REF:-6a69e64}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SRC="${MEOWX_CACHE:-$ROOT/.cache}/meowx-core"
 
