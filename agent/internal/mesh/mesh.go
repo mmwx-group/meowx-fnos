@@ -63,6 +63,17 @@ type Manager struct {
 	daemonMu sync.Mutex
 	daemon   *exec.Cmd
 	done     chan struct{}
+	// tailscaled 自己退出了（崩溃）时退避重启（1 → 60 秒）：中继设备要常驻。stopping = 是我们让它停的，不重启
+	stopping  bool
+	backoff   time.Duration
+	restartAt *time.Timer
+
+	// 设备中继（relay.go）
+	tickMu     sync.Mutex
+	relayMu    sync.Mutex
+	relayPort  int    // 防火墙放行着的中继端口（0 = 没放行）
+	relayFWErr string // 上次放行 / 撤掉失败的原因，随下一轮 tick 报给主控
+	lastTick   map[string]any
 }
 
 func (m *Manager) socket() string { return filepath.Join(m.Dir, "tailscaled.sock") }
@@ -96,6 +107,11 @@ func (m *Manager) startDaemon() error {
 	if m.daemon != nil {
 		return nil
 	}
+	m.stopping = false
+	if m.restartAt != nil {
+		m.restartAt.Stop()
+		m.restartAt = nil
+	}
 	if err := os.MkdirAll(m.Dir, 0o700); err != nil {
 		return err
 	}
@@ -117,6 +133,7 @@ func (m *Manager) startDaemon() error {
 	m.daemon = cmd
 	done := make(chan struct{})
 	m.done = done
+	started := time.Now()
 	go func() {
 		sc := bufio.NewScanner(out)
 		sc.Buffer(make([]byte, 64*1024), 1024*1024)
@@ -129,10 +146,13 @@ func (m *Manager) startDaemon() error {
 		}
 	}()
 	go func() {
-		_ = cmd.Wait()
+		err := cmd.Wait()
 		m.daemonMu.Lock()
 		if m.daemon == cmd {
 			m.daemon = nil
+			if !m.stopping {
+				m.scheduleRestartLocked(time.Since(started), err)
+			}
 		}
 		m.daemonMu.Unlock()
 		close(done)
@@ -140,8 +160,48 @@ func (m *Manager) startDaemon() error {
 	return nil
 }
 
+// nextBackoff：下一次重启前等多久（1、2、4…60 秒；上一次跑满 2 分钟才退出的从 1 秒重来）
+func nextBackoff(cur, ran time.Duration) time.Duration {
+	if ran >= 2*time.Minute || cur <= 0 {
+		return time.Second
+	}
+	if cur *= 2; cur > time.Minute {
+		return time.Minute
+	}
+	return cur
+}
+
+// scheduleRestartLocked：tailscaled 自己退出了，按退避重启（1、2、4…60 秒；跑满 2 分钟才退出的从 1 秒重来）。
+// 重启后照旧用落盘的状态与设置（不重新 tailscale up），中继设置也在 prefs 里，下一轮 tick 对账
+func (m *Manager) scheduleRestartLocked(ran time.Duration, err error) {
+	m.backoff = nextBackoff(m.backoff, ran)
+	delay := m.backoff
+	m.Log.Add("mesh", fmt.Sprintf("tailscaled 退出了（%v），%d 秒后重启", err, int(delay/time.Second)))
+	m.restartAt = time.AfterFunc(delay, func() {
+		m.daemonMu.Lock()
+		skip := m.stopping || m.daemon != nil
+		m.daemonMu.Unlock()
+		if skip || !m.Settings.Get().Mesh.Enabled {
+			return
+		}
+		if err := m.startDaemon(); err != nil {
+			m.Log.Add("mesh", "重启 tailscaled 失败："+err.Error())
+			m.daemonMu.Lock()
+			if !m.stopping && m.daemon == nil {
+				m.scheduleRestartLocked(0, err)
+			}
+			m.daemonMu.Unlock()
+		}
+	})
+}
+
 func (m *Manager) stopDaemon() {
 	m.daemonMu.Lock()
+	m.stopping = true
+	if m.restartAt != nil {
+		m.restartAt.Stop()
+		m.restartAt = nil
+	}
 	cmd, done := m.daemon, m.done
 	m.daemonMu.Unlock()
 	if cmd == nil || cmd.Process == nil {
@@ -169,6 +229,13 @@ func (m *Manager) ts(ctx context.Context, args ...string) (string, error) {
 	return string(out), err
 }
 
+// tsStdout 同 ts，只要标准输出（netcheck --format=json 的警告打在标准错误）
+func (m *Manager) tsStdout(ctx context.Context, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, filepath.Join(m.Bin, "tailscale"), append([]string{"--socket=" + m.socket()}, args...)...)
+	out, err := cmd.Output()
+	return string(out), err
+}
+
 type tsStatus struct {
 	BackendState string
 	Self         *tsPeer
@@ -182,8 +249,13 @@ type tsPeer struct {
 	OS           string
 	TailscaleIPs []string
 	Online       bool
-	Relay        string
+	Relay        string // DERP 区域代码
 	CurAddr      string
+	PeerRelay    string // 走设备中继时：ip:port:vni:N
+	// 收发字节与最近一次握手（路径上报在内核 tick 里算，这里只给网页显示）
+	RxBytes       int64
+	TxBytes       int64
+	LastHandshake time.Time
 	// 最近有没有往来。Relay 只是对端的 home DERP，不代表正在走中继：没往来时网页显示「空闲」（同 OpenWrt / 各客户端）
 	Active        bool
 	PrimaryRoutes []string
@@ -240,7 +312,12 @@ func (m *Manager) Apply(ctx context.Context) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.Settings.Get().Mesh.Enabled {
-		return m.up(ctx)
+		err := m.up(ctx)
+		if err == nil {
+			// tailscale up --reset 会清掉中继设置：入网后无条件对账一次（之后每分钟一次）
+			m.Tick(ctx, true)
+		}
+		return err
 	}
 	m.down(ctx)
 	return nil
@@ -380,6 +457,7 @@ func (m *Manager) up(ctx context.Context) error {
 	if err := firewallApply(s, st.Sites); err != nil {
 		m.Log.Add("mesh", "防火墙规则没下发成功："+err.Error())
 	}
+	m.relayFirewallReset() // firewallApply 先整套撤掉，中继的放行跟着没了
 
 	// 入网后按现在的主控 + 中继重算
 	hostsPhase1 := st.Hosts
@@ -405,6 +483,10 @@ func (m *Manager) down(ctx context.Context) {
 	}
 	m.stopDaemon()
 	firewallRemove()
+	m.relayFirewallReset()
+	m.relayMu.Lock()
+	m.lastTick, m.relayFWErr = nil, ""
+	m.relayMu.Unlock()
 	before := st.Hosts
 	st.Hosts, st.Error = nil, ""
 	st.AppliedAt = time.Now().Unix()
@@ -450,6 +532,7 @@ func (m *Manager) Leave(ctx context.Context) (warning string) {
 func (m *Manager) Shutdown() {
 	m.stopDaemon()
 	firewallRemove()
+	m.relayFirewallReset()
 }
 
 // ---------- 白名单直连（规格 miaomiaowuC/Design/meshnet-whitelist-direct.md §B） ----------
@@ -495,15 +578,19 @@ func (m *Manager) PanelView(ctx context.Context) map[string]any {
 // ---------- 状态（网页用） ----------
 
 type PeerView struct {
-	Name    string   `json:"name"`
-	DNSName string   `json:"dns_name"`
-	IP      string   `json:"ip"`
-	OS      string   `json:"os"`
-	Online  bool     `json:"online"`
-	Relay   string   `json:"relay"`
-	Direct  bool     `json:"direct"`
-	Active  bool     `json:"active"`
-	Routes  []string `json:"routes"`
+	Name      string   `json:"name"`
+	DNSName   string   `json:"dns_name"`
+	IP        string   `json:"ip"`
+	OS        string   `json:"os"`
+	Online    bool     `json:"online"`
+	Relay     string   `json:"relay"`
+	Direct    bool     `json:"direct"`
+	CurAddr   string   `json:"cur_addr,omitempty"`
+	PeerRelay string   `json:"peer_relay,omitempty"` // 走设备中继（先于直连判断，规格 mesh-peer-relay.md §2.2）
+	Active    bool     `json:"active"`
+	Routes    []string `json:"routes"`
+	RxBytes   int64    `json:"rx_bytes,omitempty"`
+	TxBytes   int64    `json:"tx_bytes,omitempty"`
 }
 
 type View struct {
@@ -546,7 +633,8 @@ func (m *Manager) View(ctx context.Context) View {
 }
 
 func peerView(p *tsPeer) PeerView {
-	v := PeerView{Name: p.HostName, DNSName: strings.TrimSuffix(p.DNSName, "."), OS: p.OS, Online: p.Online, Relay: p.Relay, Direct: p.CurAddr != "", Active: p.Active, Routes: p.PrimaryRoutes}
+	v := PeerView{Name: p.HostName, DNSName: strings.TrimSuffix(p.DNSName, "."), OS: p.OS, Online: p.Online, Relay: p.Relay,
+		Direct: p.CurAddr != "", CurAddr: p.CurAddr, PeerRelay: p.PeerRelay, Active: p.Active, Routes: p.PrimaryRoutes, RxBytes: p.RxBytes, TxBytes: p.TxBytes}
 	if len(p.TailscaleIPs) > 0 {
 		v.IP = p.TailscaleIPs[0]
 	}

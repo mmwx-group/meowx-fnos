@@ -1,12 +1,171 @@
 // 喵窝：NAS 用官方 tailscale 加入主控的喵窝（同 OpenWrt 版「喵窝」页），把局域网开放给同一管理员账号的其它设备。
 // 开关 /「保存并应用」把设置交给控制服务入网（最多一两分钟，按钮转圈等它）；页面开着时每 5 秒取一次状态。
 // 主控那边的信息（访问范围、设备上限、同网络的设备 / 站点、可经喵窝连接的服务器）与「白名单节点经喵窝连线」开关在 MeshPanel：
-// 要向主控发请求，只在打开页面、应用完时取一次，不进 5 秒一次的轮询
+// 要向主控发请求，只在打开页面、应用完时取一次，不进 5 秒一次的轮询。
+// 设备中继（规格 miaomiaowuC/Design/mesh-peer-relay.md §2.4 / §5.3，同 OpenWrt 版）：主控 status 带 device_relay.enabled 时
+// 显示 RelayCard（开关 / 端口 / 静态地址 / DDNS / 共享范围、状态、NAT 与端口映射提示、正在经本机中继的会话）；页面看得见时
+// 每 15 秒取一次主控汇总的路径（GET /mesh/paths，顺手让控制服务在后台对账一次），「其它设备」按它显示经哪台中继
 import { html, useState, useEffect, useRef } from '../lib.js';
 import { get, put, post } from '../api.js';
 import { useStore, toast, refreshPanel } from '../store.js';
-import { Card, Field, Switch, Button, Dialog } from '../ui.js';
-import { same, stripPeriod } from '../util.js';
+import { Card, Field, Switch, Button, Dialog, TextInput, NumberInput, Select } from '../ui.js';
+import { same, stripPeriod, formatBytes } from '../util.js';
+
+// peer_relay 的「ip:port:vni:N」（或 ip:port:N）→ ip:port
+const relayAddr = (v) => String(v ?? '').replace(/(:vni)?:[0-9]+$/, '');
+const linksOf = (paths) => (paths?.paths?.success !== false ? paths?.paths?.links ?? [] : []);
+
+// 一条主控记录的路径文字：direct / peer_relay / derp，没有记录不显示
+function linkPathText(l) {
+    if (l?.path == 'direct') {
+        return '直连';
+    }
+    if (l?.path == 'peer_relay') {
+        return l.via?.name ? `经 ${l.via.name} 中继${l.via.owner == 'other' ? '（他人的）' : ''}` : `经设备中继 ${l.via_addr || ''}`;
+    }
+    if (l?.path == 'derp') {
+        return `经中继服务器 ${l.derp?.name || l.derp?.region_code || ''}`;
+    }
+    return '';
+}
+
+// 本机看到的对端路径：类型以本机实时值为准，中继设备名 / 中继服务器名从主控的 links 补
+function peerPathText(p, paths) {
+    if (!p.online) {
+        return '离线';
+    }
+    const links = linksOf(paths);
+    if (p.peer_relay) {
+        const addr = relayAddr(p.peer_relay);
+        const l = links.find((x) => x.path == 'peer_relay' && x.via_addr == addr) ?? links.find((x) => x.b?.ip == p.ip && x.path == 'peer_relay');
+        return l?.via?.name ? linkPathText(l) : `经设备中继 ${addr}`;
+    }
+    if (p.direct) {
+        return '直连';
+    }
+    if (!p.active) {
+        return '空闲';
+    }
+    if (p.relay) {
+        const l = links.find((x) => x.path == 'derp' && x.derp?.region_code == p.relay);
+        return l?.derp?.name ? `经中继服务器 ${l.derp.name}` : `经中继 ${p.relay}`;
+    }
+    return '';
+}
+
+function agoText(ts) {
+    const t = Date.parse(ts ?? '');
+    return t ? `${Math.max(0, Math.round((Date.now() - t) / 60000))} 分钟前` : '';
+}
+
+const relayStates = { disabled: '已关闭', pending: '等待本机按新设置开启…', active: '中继中', version_too_old: 'tailscale 版本太旧', error: '出错', offline: '离线' };
+
+// 设备中继一节。paths = GET /mesh/paths（父组件 15 秒一刷）；dr = 主控 status 的 device_relay
+function RelayCard({ dr, paths }) {
+    const [info, setInfo] = useState(null);     // GET /mesh/relay
+    const [form, setForm] = useState(null);
+    const [net, setNet] = useState(undefined);  // netcheck：undefined = 还没查，null = 在查
+    const [busy, setBusy] = useState(false);
+    const load = async () => {
+        try {
+            const r = await get('/mesh/relay');
+            setInfo(r);
+            const c = r.relay ?? {};
+            setForm({ enabled: !!c.enabled, port: c.port || 40000, eps: (c.static_endpoints ?? []).join(', '), ddns: c.ddns_host ?? '', share: c.share == 'all' ? 'all' : 'self' });
+            // NAT 情况：中继开着时打开页面查一次（有网络开销，不进轮询）
+            if (c.enabled && net === undefined) {
+                setNet(null);
+                get('/mesh/netcheck').then(setNet, () => setNet({ success: false }));
+            }
+        } catch (err) {
+            setInfo({ success: false, error: err.message });
+        }
+    };
+    useEffect(() => { load(); }, []);
+    if (!info || !form) {
+        return html`<${Card} title="设备中继" i=${2}><p class="muted">正在载入…</p><//>`;
+    }
+    if (info.success === false) {
+        return html`<${Card} title="设备中继" i=${2}><p class="hint">${stripPeriod(info.error || '没能读到中继设置')}</p><${Button} small onClick=${load}>重试<//><//>`;
+    }
+    const r = info.relay ?? {};
+    const last = paths?.last ?? info.last;
+    const unsupported = last?.relay_supported === false || info.local?.supported === false;
+    const save = async () => {
+        setBusy(true);
+        try {
+            const res = await put('/mesh/relay', {
+                enabled: form.enabled, port: +form.port || 40000,
+                static_endpoints: form.eps.split(/[\s,，]+/).map((x) => x.trim()).filter(Boolean),
+                ddns_host: form.ddns.trim(), share: dr.can_share ? form.share : (r.share || 'self'),
+            });
+            if (res?.error) {
+                toast(`中继设置没保存成功：${stripPeriod(res.error)}`, 'warn');
+            } else {
+                toast(form.enabled ? '已保存，正在按新设置开启中继' : '已关闭设备中继');
+                setTimeout(load, 8000);   // 控制服务在后台对账（tailscale set + 补报），几秒后再取一次
+            }
+        } catch (err) {
+            toast(`中继设置没保存成功：${stripPeriod(err.message)}`, 'warn');
+        } finally {
+            setBusy(false);
+            load();
+        }
+    };
+    // 状态以本机上次上报拿到的为准（3 分钟内），否则用主控的
+    const fresh = last?.state && last.at && Date.now() / 1000 - last.at < 180;
+    const state = fresh ? last.state : (r.state || (r.enabled ? 'pending' : 'disabled'));
+    const message = fresh ? last.message : r.message;
+    const relays = paths?.paths?.relays ?? [];
+    const mine = relays.find((x) => String(x.device_id) == String(info.device_id));
+    const sessions = mine?.sessions ?? [];
+    const local = paths?.local ?? null;
+    const end = (x) => (x?.type == 'other' ? '其他用户' : x?.name || '?');
+    const port = +form.port || r.port || 40000;
+    return html`<${Card} title="设备中继" i=${2} desc="两台喵窝设备打洞失败时，经这台 NAS 的一个 UDP 端口转发，比中继服务器快。流量仍是两端之间端到端加密，NAS 看不到内容。">
+        ${unsupported && html`<p class="error-text">这个 tailscale（${info.version || '?'}）不能当设备中继：要 ${dr.min_version || info.min_version} 以上、带中继服务器功能的版本（升级 MeowX）。</p>`}
+        ${!info.device_id ? html`<p class="hint">先打开喵窝并入网。</p>` : html`
+            ${r.success === false && html`<p class="error-text">没能从主控读到中继设置：${stripPeriod(r.error)}</p>`}
+            <${Field} label="作为喵窝中继" desc=${(relayStates[state] ?? state) + (message ? ' · ' + stripPeriod(message) : '')}>
+                <${Switch} label="作为喵窝中继" checked=${form.enabled} onChange=${(on) => setForm({ ...form, enabled: on })} />
+            <//>
+            ${last?.error && html`<p class="hint">${stripPeriod(last.error)}</p>`}
+            <${Field} label="UDP 端口" desc="缺省 40000。飞牛系统防火墙里已预先放行 40000/udp，改成别的端口要到飞牛的防火墙设置里自己放行">
+                <${NumberInput} value=${form.port} min=${1024} max=${65535} placeholder="40000" onChange=${(v) => setForm({ ...form, port: v })} />
+            <//>
+            <${Field} label="静态地址" desc="可选，对外公布的 公网IP:端口，用逗号分隔，最多 4 个（IPv6 加方括号）" wide>
+                <${TextInput} mono value=${form.eps} placeholder="203.0.113.7:40000" onChange=${(v) => setForm({ ...form, eps: v })} />
+            <//>
+            <${Field} label="DDNS 域名" desc="可选，家里 IP 会变时填写，本机每 5 分钟解析一次" wide>
+                <${TextInput} value=${form.ddns} placeholder="home.example.com" onChange=${(v) => setForm({ ...form, ddns: v })} />
+            <//>
+            ${dr.can_share && html`<${Field} label="共享范围">
+                <${Select} value=${form.share} onChange=${(v) => setForm({ ...form, share: v })} options=${[['self', '只给自己的设备用'], ['all', '网络里的所有成员']]} />
+            <//>`}
+            <div class="card__actions" style="justify-content:flex-start;margin-top:8px">
+                <${Button} kind="primary" disabled=${busy} onClick=${save}>${busy ? '正在保存…' : '保存'}<//>
+            </div>
+            ${r.enabled && html`<p class="hint">NAS 在路由器后面时，需要在路由器上把 UDP ${port} 映射到这台 NAS。映射后外网地址或端口不同时，把映射后的 公网IP:端口 写进静态地址，主控才能在会话上报之前认出这台中继。</p>`}
+            ${r.enabled && net === null && html`<p class="muted">正在检测 NAT…</p>`}
+            ${r.enabled && net?.success && net.mapping_varies === true && html`<p class="error-text">当前网络难以被外网访问（NAT 映射随目标变化），建议填写静态地址并做端口映射。</p>`}
+            ${r.enabled && net?.success && (net.global_v4 || net.global_v6) && html`<p class="hint">中继服务器看到的公网地址：${[net.global_v4, net.global_v6].filter(Boolean).join(', ')}</p>`}
+            ${mine && (sessions.length > 0 || mine.unmatched_sessions > 0) && html`
+                <div class="section-title">正在经本机中继（${sessions.length}）</div>
+                <div class="list">${sessions.map((x) => html`<div class="item">
+                    <div class="item__main"><div class="item__name">${end(x.a)} ↔ ${end(x.b)}</div>
+                        <div class="item__meta">${formatBytes(x.bytes ?? 0)}</div></div>
+                </div>`)}</div>
+                ${mine.unmatched_sessions > 0 && html`<p class="hint">另有 ${mine.unmatched_sessions} 个未识别的连接</p>`}`}
+            ${!mine && local?.sessions?.length > 0 && html`
+                <div class="section-title">正在经本机中继（${local.sessions.length}）</div>
+                <div class="list">${local.sessions.map((x) => html`<div class="item">
+                    <div class="item__main"><div class="item__name mono">${(x.clients ?? []).map((c) => c.endpoint || '?').join(' ↔ ')}</div>
+                        <div class="item__meta">${formatBytes((x.clients ?? []).reduce((n, c) => n + (c.bytes_tx ?? 0), 0))}</div></div>
+                </div>`)}</div>
+                <p class="hint">主控不可达：显示本机记录的会话（只有外网地址与流量，没有设备名）。</p>`}
+        `}
+    <//>`;
+}
 
 function stateLabel(v, applying) {
     if (applying) {
@@ -117,6 +276,7 @@ export function Mesh({ active, go }) {
     const [applying, setApplying] = useState(false);
     const [leaving, setLeaving] = useState(false);
     const [panelInfo, setPanelInfo] = useState(null);   // GET /mesh/panel；null = 还在取
+    const [paths, setPaths] = useState(null);           // GET /mesh/paths（设备中继开放时 15 秒一次）
     // 表单是否被改过：没改过才跟着取回的状态刷新（填了一半的网段不丢）
     const touched = useRef(false);
 
@@ -148,6 +308,19 @@ export function Mesh({ active, go }) {
             loadPanel();
         }
     }, [active, data?.mesh?.panel_logged_in ?? panel?.logged_in]);
+
+    // 主控汇总的路径：主控开放了设备中继、喵窝在跑、页面看得见时每 15 秒一次
+    const relayDR = panelInfo?.view?.status?.device_relay;
+    const pathsOn = !!(active && relayDR?.enabled && data?.mesh?.settings?.enabled && data?.mesh?.backend == 'Running');
+    useEffect(() => {
+        if (!pathsOn) {
+            return;
+        }
+        const tick = () => !document.hidden && get('/mesh/paths').then(setPaths, () => { });
+        tick();
+        const t = setInterval(tick, 15000);
+        return () => clearInterval(t);
+    }, [pathsOn]);
 
     useEffect(() => {
         if (!active) {
@@ -280,6 +453,8 @@ export function Mesh({ active, go }) {
 
         ${loggedIn && html`<${MeshPanel} info=${panelInfo} onReload=${loadPanel} />`}
 
+        ${loggedIn && relayDR?.enabled && s.enabled && v.backend == 'Running' && html`<${RelayCard} dr=${relayDR} paths=${paths} />`}
+
         ${loggedIn && s.enabled && v.backend == 'Running' && html`<${Card} title=${`其它设备（${peers.length}）`} i=${2}>
             ${peers.length == 0
                 ? html`<p class="hint">还没有其它设备：在用同一管理员账号登录的 MeowX 里打开「喵窝」即可。</p>`
@@ -287,10 +462,15 @@ export function Mesh({ active, go }) {
                     <span class=${'peer-dot' + (p.online ? ' is-online' : '')}></span>
                     <div class="item__main">
                         <div class="item__name">${p.name || p.dns_name}</div>
-                        <div class="item__meta">${[p.ip, (p.routes ?? []).join(', '), p.os,
-                        p.online ? (p.direct ? '直连' : !p.active ? '空闲' : p.relay ? `经中继 ${p.relay}` : '') : '离线'].filter(Boolean).join(' · ')}</div>
+                        <div class="item__meta">${[p.ip, (p.routes ?? []).join(', '), p.os, peerPathText(p, paths)].filter(Boolean).join(' · ')}</div>
                     </div>
                 </div>`)}</div>`}
+            ${linksOf(paths).filter((l) => l.b?.ip && !peers.some((p) => p.ip == l.b.ip)).map((l) => html`<div class="list"><div class="item" style=${l.stale ? 'opacity:.55' : ''}>
+                <div class="item__main">
+                    <div class="item__name">${l.b.name || l.b.ip}</div>
+                    <div class="item__meta">${[l.b.ip, linkPathText(l), l.stale && agoText(l.reported_at)].filter(Boolean).join(' · ')}</div>
+                </div>
+            </div></div>`)}
         <//>`}
 
         ${loggedIn && html`<${Card} i=${3}>

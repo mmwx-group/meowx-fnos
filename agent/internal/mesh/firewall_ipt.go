@@ -106,3 +106,14 @@ func ipv4(v uint32) string {
 	binary.BigEndian.PutUint32(b, v)
 	return net.IP(b).String()
 }
+
+const meshRelay = "MEOWX_MESH_RELAY"
+
+// relayScript：设备中继的 UDP 端口放行（iptables 后端）：filter INPUT 最前面挂 MEOWX_MESH_RELAY，只放行这一个端口
+func relayScript(port int) *fw.Script {
+	sc := &fw.Script{}
+	sc.Chain("filter", meshRelay)
+	sc.Add("filter", fmt.Sprintf("-A %s -p udp --dport %d -j ACCEPT", meshRelay, port))
+	sc.Add("filter", "-I INPUT 1 -j "+meshRelay)
+	return sc
+}

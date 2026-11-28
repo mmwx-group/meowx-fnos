@@ -23,6 +23,7 @@ import (
 	"github.com/mmwx-group/meowx-fnos/agent/internal/app"
 	"github.com/mmwx-group/meowx-fnos/agent/internal/core"
 	"github.com/mmwx-group/meowx-fnos/agent/internal/hijack"
+	"github.com/mmwx-group/meowx-fnos/agent/internal/mesh"
 	"github.com/mmwx-group/meowx-fnos/agent/internal/platform"
 	"github.com/mmwx-group/meowx-fnos/agent/internal/store"
 )
@@ -81,6 +82,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/mesh/leave", s.meshLeave)
 	mux.HandleFunc("GET /api/mesh/panel", s.meshPanel)
 	mux.HandleFunc("PUT /api/mesh/whitelist", s.meshWhitelist)
+	mux.HandleFunc("GET /api/mesh/relay", s.meshRelay)
+	mux.HandleFunc("PUT /api/mesh/relay", s.meshRelaySave)
+	mux.HandleFunc("GET /api/mesh/paths", s.meshPaths)
+	mux.HandleFunc("GET /api/mesh/netcheck", s.meshNetcheck)
 
 	mux.Handle("/api/core/", s.coreProxy())
 	mux.Handle("/", http.FileServerFS(s.Web))
@@ -808,6 +813,41 @@ func (s *Server) meshLeave(w http.ResponseWriter, r *http.Request) {
 	warning := s.App.Mesh.Leave(ctx)
 	go s.App.MeshDirectChanged(context.Background(), before)
 	writeJSON(w, map[string]any{"ok": true, "warning": warning})
+}
+
+// GET /api/mesh/relay：设备中继一节（本机编号、主控里这台的中继配置与状态、本机中继、版本、上次对账）
+func (s *Server) meshRelay(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
+	defer cancel()
+	writeJSON(w, s.App.Mesh.RelayView(ctx))
+}
+
+// PUT /api/mesh/relay {enabled, port, static_endpoints, ddns_host, share}：存到主控（以主控为准），之后在后台对账
+func (s *Server) meshRelaySave(w http.ResponseWriter, r *http.Request) {
+	var cfg mesh.RelayConfig
+	if !readJSON(w, r, &cfg) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
+	defer cancel()
+	res, err := s.App.Mesh.SaveRelay(ctx, cfg)
+	if err != nil {
+		writeJSON(w, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, res)
+}
+
+// GET /api/mesh/paths：主控汇总的路径（本机为一端）+ 上次对账；网页看得见时每 15 秒一次
+func (s *Server) meshPaths(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
+	defer cancel()
+	writeJSON(w, s.App.Mesh.Paths(ctx))
+}
+
+// GET /api/mesh/netcheck：NAT 情况（tailscale netcheck，只在打开中继一节时调）
+func (s *Server) meshNetcheck(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, s.App.Mesh.Netcheck(r.Context()))
 }
 
 // ---------- 内核的 REST API（节点、连接、日志，WebSocket 也转） ----------

@@ -23,6 +23,8 @@ import (
 //   - Docker 把 IPv4 FORWARD 默认设成丢弃：在 Docker 留给用户的 DOCKER-USER 链里插两条放行（与 iptables 写出来的
 //     `-i tailscale0 -j ACCEPT` / `-o tailscale0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT` 同样的表达式，
 //     iptables-nft 认得），关掉时只删这两条。没有 DOCKER-USER（没装 Docker）时不需要。
+//   - 设备中继的 UDP 端口（relayFirewall）：同一张表里单独一条 relay 链（input 钩子），开 / 撤只动这条链；
+//     firewallApply / firewallRemove 整张表重建时它跟着没了，由 Manager.relayFirewallReset 让下一轮 tick 重开。
 // iptables 后端（群晖等没有 nf_tables 的内核）见 firewall_ipt.go。
 
 const meshTable = "meowx_mesh"
@@ -197,4 +199,65 @@ func lastAddr(n *net.IPNet) []byte {
 	out := make([]byte, 4)
 	binary.BigEndian.PutUint32(out, ip|(0xffffffff>>ones))
 	return out
+}
+
+// relayFirewall：放行设备中继的 UDP 端口（port = 0 撤掉）
+func relayFirewall(port int) error {
+	if ipt, ok := fw.Current(); ok {
+		if err := ipt.Cleanup(meshRelay); err != nil {
+			return err
+		}
+		if port <= 0 {
+			return nil
+		}
+		return ipt.Restore(relayScript(port))
+	}
+	for _, ipt := range fw.Variants(fw.Exec) {
+		_ = ipt.Cleanup(meshRelay) // 换过后端时留下的
+	}
+	c, err := nftables.New()
+	if err != nil {
+		return err
+	}
+	var table *nftables.Table
+	if tables, err := c.ListTablesOfFamily(nftables.TableFamilyINet); err == nil {
+		for _, t := range tables {
+			if t.Name == meshTable {
+				table = t
+			}
+		}
+	}
+	if table != nil {
+		if chains, err := c.ListChainsOfTableFamily(nftables.TableFamilyINet); err == nil {
+			for _, ch := range chains {
+				if ch.Table.Name == meshTable && ch.Name == "relay" {
+					c.FlushChain(ch)
+					c.DelChain(ch)
+				}
+			}
+		}
+	}
+	if port <= 0 {
+		if table == nil {
+			return nil
+		}
+		return c.Flush()
+	}
+	if table == nil {
+		table = c.AddTable(&nftables.Table{Family: nftables.TableFamilyINet, Name: meshTable})
+	}
+	ch := c.AddChain(&nftables.Chain{Name: "relay", Table: table, Type: nftables.ChainTypeFilter,
+		Hooknum: nftables.ChainHookInput, Priority: nftables.ChainPriorityFilter})
+	c.AddRule(&nftables.Rule{Table: table, Chain: ch, Exprs: []expr.Any{
+		&expr.Meta{Key: expr.MetaKeyL4PROTO, Register: 1},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{unix.IPPROTO_UDP}},
+		&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseTransportHeader, Offset: 2, Len: 2},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: binaryutil.BigEndian.PutUint16(uint16(port))},
+		&expr.Counter{},
+		&expr.Verdict{Kind: expr.VerdictAccept},
+	}})
+	if err := c.Flush(); err != nil {
+		return fmt.Errorf("下发中继端口的 nftables 规则：%w", err)
+	}
+	return nil
 }

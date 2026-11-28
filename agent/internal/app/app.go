@@ -450,7 +450,7 @@ func (a *App) Shutdown() {
 	a.Mesh.Shutdown()
 }
 
-// Loop：定时任务（订阅自动更新、白名单上报），每分钟看一次
+// Loop：定时任务（订阅自动更新、白名单上报、喵窝的设备中继 / 路径上报），每分钟看一次
 func (a *App) Loop(ctx context.Context) {
 	tick := time.NewTicker(time.Minute)
 	defer tick.Stop()
@@ -468,6 +468,10 @@ func (a *App) Loop(ctx context.Context) {
 			if a.reportDue(now, lastReport) {
 				lastReport = now
 				a.panelReport(ctx, true)
+			}
+			// 喵窝开着：报路径、报中继、按主控的 desired 开关中继与防火墙（内核 panel mesh tick，规格 mesh-peer-relay.md §5.3）
+			if a.Settings.Get().Mesh.Enabled {
+				go a.Mesh.Tick(ctx, false)
 			}
 		}
 	}
