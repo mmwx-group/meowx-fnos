@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"net/netip"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -13,35 +12,30 @@ import (
 // 喵窝设备中继：认出中继设备的名字（规格 miaomiaowuC/Design/mesh-peer-relay.md §2.4，与 meowx-core / OpenWrt 同一套规则）。
 // tailscale 只给中继地址（PeerRelay「ip:port:vni:N」，也认「ip:port:N」，IPv6「[ip]:port:…」），拿它的 IP 去对设备列表里
 // 各设备上报的公网端点（Peer.Addrs）。同一公网 IP 后面常有好几台（家里路由器、电脑、手机共用出口）：对上不止一台时先只留
-// 授权给本机的中继（对本机有 tailscale.com/cap/relay-target 能力），还不止一台再看端口也对上的，仍不止一台就不认（空串，
+// 授权给本机的中继（对本机有 tailscale.com/cap/relay-target 能力），仍不止一台就不认（空串，
 // 网页写「经设备中继」，不猜）。
 
-// relayEndpoint 从 PeerRelay 取出中继的地址与端口（端口认不出时为 0，只按 IP 对）
-func relayEndpoint(relay string) (netip.Addr, uint16, bool) {
-	var host, rest string
+// relayEndpoint 从 PeerRelay 取出中继的 IP
+func relayEndpoint(relay string) (netip.Addr, bool) {
+	var host string
 	if strings.HasPrefix(relay, "[") {
 		end := strings.Index(relay, "]")
 		if end < 0 {
-			return netip.Addr{}, 0, false
+			return netip.Addr{}, false
 		}
-		host, rest = relay[1:end], strings.TrimPrefix(relay[end+1:], ":")
+		host = relay[1:end]
 	} else {
 		i := strings.Index(relay, ":")
 		if i < 0 {
-			return netip.Addr{}, 0, false
+			return netip.Addr{}, false
 		}
-		host, rest = relay[:i], relay[i+1:]
+		host = relay[:i]
 	}
 	addr, err := netip.ParseAddr(host)
 	if err != nil {
-		return netip.Addr{}, 0, false
+		return netip.Addr{}, false
 	}
-	portText, _, _ := strings.Cut(rest, ":")
-	port, err := strconv.ParseUint(portText, 10, 16)
-	if err != nil {
-		port = 0
-	}
-	return addr.Unmap(), uint16(port), true
+	return addr.Unmap(), true
 }
 
 // shortName 设备名：HostName，没有时取 DNSName 的第一段（去掉 MagicDNS 后缀）
@@ -53,70 +47,38 @@ func shortName(p *tsPeer) string {
 	return name
 }
 
-// relayViaName target 走设备中继时的中继设备名；peers 是全部对端，isRelayTarget 为 nil = 不知道谁授权了本机
+// relayViaName target 走设备中继时的中继设备名；peers 是全部对端，isRelayTarget 为 nil = 不知道谁授权了本机。
+// 不看端口：中继端口（如 40000）与设备自己的 tailscale 端口本来就不同，按端口只会碰巧对上无关的设备
 func relayViaName(target *tsPeer, peers []*tsPeer, isRelayTarget func(*tsPeer) bool) string {
-	addr, port, ok := relayEndpoint(target.PeerRelay)
+	addr, ok := relayEndpoint(target.PeerRelay)
 	if !ok {
 		return ""
 	}
-	var byIP, byPort []*tsPeer
+	var byIP []*tsPeer
 	for _, q := range peers {
 		if q == target {
 			continue
 		}
-		ipHit, portHit := false, false
 		for _, a := range q.Addrs {
-			ap, err := netip.ParseAddrPort(a)
-			if err != nil || ap.Addr().Unmap() != addr {
-				continue
-			}
-			ipHit = true
-			if port != 0 && ap.Port() == port {
-				portHit = true
+			if ap, err := netip.ParseAddrPort(a); err == nil && ap.Addr().Unmap() == addr {
+				byIP = append(byIP, q)
+				break
 			}
 		}
-		if ipHit {
-			byIP = append(byIP, q)
-		}
-		if portHit {
-			byPort = append(byPort, q)
-		}
 	}
-	switch len(byIP) {
-	case 0:
-		return ""
-	case 1:
-		return shortName(byIP[0])
-	}
-	if isRelayTarget != nil {
+	if len(byIP) > 1 && isRelayTarget != nil {
 		var targets []*tsPeer
 		for _, q := range byIP {
 			if isRelayTarget(q) {
 				targets = append(targets, q)
 			}
 		}
-		if len(targets) == 1 {
-			return shortName(targets[0])
-		}
-		if len(targets) > 1 {
-			byIP = targets
-		}
+		byIP = targets
 	}
-	var hit *tsPeer
-	for _, q := range byPort {
-		for _, c := range byIP {
-			if q == c {
-				if hit != nil {
-					return ""
-				}
-				hit = q
-			}
-		}
-	}
-	if hit == nil {
+	if len(byIP) != 1 {
 		return ""
 	}
-	return shortName(hit)
+	return shortName(byIP[0])
 }
 
 // relayCaps 「这台是不是授权给本机的中继」的缓存（tailscale whois 的 CapMap，网页几秒一刷，每台 5 分钟问一次）
