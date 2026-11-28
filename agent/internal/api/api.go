@@ -14,6 +14,8 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"os"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"strconv"
@@ -22,6 +24,7 @@ import (
 
 	"github.com/mmwx-group/meowx-fnos/agent/internal/app"
 	"github.com/mmwx-group/meowx-fnos/agent/internal/core"
+	"github.com/mmwx-group/meowx-fnos/agent/internal/extras"
 	"github.com/mmwx-group/meowx-fnos/agent/internal/hijack"
 	"github.com/mmwx-group/meowx-fnos/agent/internal/mesh"
 	"github.com/mmwx-group/meowx-fnos/agent/internal/platform"
@@ -31,6 +34,8 @@ import (
 type Server struct {
 	App *app.App
 	Web fs.FS // 网页界面静态文件
+
+	extras extras.Cache // 节点页的回程奖牌 / 解锁结论（主控按需拉，缓存 10 分钟）
 }
 
 func (s *Server) Handler() http.Handler {
@@ -76,6 +81,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/panel/po0", s.panelPo0)
 	mux.HandleFunc("POST /api/panel/ggy", s.panelGGY)
 	mux.HandleFunc("POST /api/panel/akile", s.panelAkile)
+	mux.HandleFunc("GET /api/node-extras", s.nodeExtras)
 
 	mux.HandleFunc("GET /api/mesh", s.meshView)
 	mux.HandleFunc("PUT /api/mesh", s.meshSave)
@@ -732,6 +738,31 @@ func (s *Server) panelAkile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.panelRun(w, r, args...)
+}
+
+// GET /api/node-extras[?force=1]：节点的三网回程奖牌与解锁检测结论（`meowx-core panel extras <运行配置>`），
+// 按运行配置里的节点名给出。没登录主控回空结果；结果缓存 10 分钟，运行配置 / 登录状态变了作废；失败时保留上次的结果并带 error
+func (s *Server) nodeExtras(w http.ResponseWriter, r *http.Request) {
+	paths := s.App.Core.Paths
+	cfg := paths.ConfigPath()
+	panelState := filepath.Join(paths.Panel, "panel.json")
+	_, err := os.Stat(panelState)
+	loggedIn := err == nil
+	key := ""
+	if loggedIn {
+		key = fileStamp(cfg) + "|" + fileStamp(panelState)
+	}
+	run := func(ctx context.Context) (json.RawMessage, error) { return s.App.Core.Panel(ctx, "extras", cfg) }
+	writeJSON(w, s.extras.Get(r.Context(), loggedIn, key, r.URL.Query().Get("force") == "1", run))
+}
+
+// 文件的「大小 + 修改时间」指纹（不存在 = 空）
+func fileStamp(path string) string {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return ""
+	}
+	return strconv.FormatInt(fi.Size(), 10) + "@" + strconv.FormatInt(fi.ModTime().UnixNano(), 10)
 }
 
 // ---------- 喵窝 ----------

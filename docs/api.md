@@ -67,7 +67,13 @@ Profile：`{id, name, url?, info_url?, user_agent?, from_panel?, updated_at(秒)
 | POST | `/api/panel/logout` | 退出；删掉从主控导入的订阅（在用的删掉后停内核） |
 | GET | `/api/panel/subscriptions` | 账户下的订阅（`panel subscriptions`） |
 | POST | `/api/panel/import` | `{url, name}` 导入账户下的一份并切过去 |
+| GET | `/api/node-extras` | 节点页的三网回程奖牌与解锁检测结论（`panel extras <运行配置>`，见下）；`?force=1` 强制重拉 |
 | POST | `/api/panel/po0` | `{action: status\|enable\|disable\|fetch\|add\|note\|remove, address?, token?, index?, note?}`：每台带上一次上报的结果 `result`，自定义的带 `note`（备注，最多 40 字，空 = 清除）；`enable` / `add` 之后后台补报一次 |
+
+`GET /api/node-extras` 回 `{logged_in, features: {return_routes, unlock_check}, nodes: {节点名: {medal?, routes?, unlocks?}}, failed?, fetched_at?, error?}`：
+内核先问主控 `/user/features`，开着才拉 `/user/return-routes`、`/user/unlocks`，按运行配置里的节点认（名字相同优先，对不上按 type / server / port）；
+`failed` 是主控那边没拿到的部分。没登录主控时 `logged_in: false`、`nodes` 为空。结果在内存里缓存 10 分钟，运行配置或登录状态变了作废；
+同一时间只跑一次，并发请求等同一次；失败时 `nodes` 保留上一次成功的结果、`error` 写原因，失败后 1 分钟内不重试（`force` 除外）。
 
 ## GGY 加白
 
