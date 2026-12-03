@@ -1,7 +1,8 @@
 package app
 
 // 本地规则（规格 miaomiaowuC/Design/local-rules.md）：连接页「选去向」与「本地规则」页写的规则存在 settings.json 的 local_rules，
-// 生成运行配置时排在 po0 直连之后、混入设置的自定义规则之前（runcfg）；改了且内核在跑就让它热重载（不重启进程，已有连接不断）。
+// 生成运行配置时排在 po0 直连之后、混入设置的自定义规则之前（runcfg）；改了且内核在跑就让它热重载（不重启进程，已有连接不断），
+// 开关开着但内核这会儿没在跑就只把新的运行配置写盘。
 // 同步到主控经 `meowx-core panel local-rules preview|sync`（内核只转发），同步状态存 /data/local-rules-sync.json。
 
 import (
@@ -168,8 +169,8 @@ func (a *App) DeleteLocalRule(ctx context.Context, id string) (wasSynced bool, a
 	return wasSynced, applyErr, err
 }
 
-// changeLocalRules 改规则表、存盘；生成出来的规则行变了且内核在跑就热重载。
-// 规则行没变（比如加了一条暂不生效的）、内核没开：只存设置
+// changeLocalRules 改规则表、存盘；开关开着且生成出来的规则行变了，就让运行配置跟上（reloadConfig）。
+// 开关关着、规则行没变（比如加了一条暂不生效的）：只存设置
 func (a *App) changeLocalRules(ctx context.Context, fn func([]localrules.Rule) ([]localrules.Rule, error)) (applyErr, err error) {
 	before := a.Settings.Get()
 	saved, err := a.Settings.Update(func(cur *store.Settings) error {
@@ -183,7 +184,7 @@ func (a *App) changeLocalRules(ctx context.Context, fn func([]localrules.Rule) (
 	if err != nil {
 		return nil, err
 	}
-	if !saved.Enabled || !a.Core.Status().Running {
+	if !saved.Enabled {
 		return nil, nil
 	}
 	groups := a.localRuleGroups(saved)
@@ -193,15 +194,21 @@ func (a *App) changeLocalRules(ctx context.Context, fn func([]localrules.Rule) (
 	return a.reloadConfig(ctx), nil
 }
 
-// reloadConfig 按当前设置重新生成运行配置，让正在跑的内核热重载（core.Supervisor.Reload：不重启进程，监听端口 / TUN 不重建，
-// 已有连接不断），只给本地规则用——别的设置照旧走 Apply（重启内核）。
-// 内核先整份解析新配置，不认就原样不动、把原因交回来：这时磁盘上的 config.yaml 也不换（内核日后自己重启读到的仍是能用的那份），
-// 规则留在设置里，下次套用时再生效。内核换上之后才把新配置落盘。期间内核没在跑了（被别处停掉）就什么都不做
+// reloadConfig 按当前设置重新生成运行配置并让它生效，只给本地规则用——别的设置照旧走 Apply（重启内核）。开关关着什么都不做。
+//
+// 内核在跑：热重载（core.Supervisor.Reload：不重启进程，监听端口 / TUN 不重建，已有连接不断）。内核先整份解析新配置，
+// 不认就原样不动、把原因交回来，这时磁盘上的 config.yaml 也不换（内核日后自己重启读到的仍是能用的那份）；换上之后才落盘。
+//
+// 开关开着但内核这会儿没在跑（崩了、监管正在退避等重启，或上次启动没成）：只把新的运行配置写盘，内核下次起来读到的就是它。
+// 不在这里启动内核——监管自己会按退避重启，这里再起一个会和它撞上。写盘之前照「检查配置」的设置让内核试读一遍（同 Apply），
+// 没通过就不换。
+//
+// 两种情况下没换上的规则都留在设置里，下次套用时再生效。
 func (a *App) reloadConfig(ctx context.Context) error {
 	a.applyMu.Lock()
 	defer a.applyMu.Unlock()
 	s := a.Settings.Get()
-	if !s.Enabled || !a.Core.Status().Running {
+	if !s.Enabled || s.Profile == "" {
 		return nil
 	}
 	profile, err := os.ReadFile(a.Profiles.Path(s.Profile))
@@ -212,14 +219,24 @@ func (a *App) reloadConfig(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if err := a.Core.Reload(ctx, cfg); err != nil {
-		a.Log.Add("agent", "本地规则没能套用（运行中的配置保持不变）："+err.Error())
+	running := a.Core.Status().Running
+	if running {
+		err = a.Core.Reload(ctx, cfg)
+	} else if s.TestProfile {
+		err = a.Core.Test(ctx, cfg)
+	}
+	if err != nil {
+		a.Log.Add("agent", "本地规则没能套用（运行配置保持不变）："+err.Error())
 		return err
 	}
 	if err := store.WriteFileAtomic(a.Core.Paths.ConfigPath(), cfg, 0o600); err != nil {
 		return err
 	}
-	a.Log.Add("agent", "本地规则已更新，内核已重新载入配置")
+	if running {
+		a.Log.Add("agent", "本地规则已更新，内核已重新载入配置")
+	} else {
+		a.Log.Add("agent", "本地规则已更新，内核没在运行：运行配置已写好，下次启动时生效")
+	}
 	return nil
 }
 

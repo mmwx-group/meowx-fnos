@@ -17,9 +17,13 @@ import (
 )
 
 // 假内核：`panel local-rules <cmd> …` 的参数与标准输入记到 args-<cmd> / stdin-<cmd>，按 reply-<cmd> / code-<cmd> 应答；
-// 当成内核进程起（-d …）时只是挂着，外部控制由测试里的 httptest 服务扮演
+// 当成内核进程起（-d …）时只是挂着，外部控制由测试里的 httptest 服务扮演；试读配置（… -t）按 reply-test / code-test 应答
 const fakeLocalRulesCore = `#!/bin/sh
 dir="$(dirname "$0")"
+case " $* " in *" -t "*)
+  [ -f "$dir/reply-test" ] && cat "$dir/reply-test"
+  exit "$(cat "$dir/code-test" 2>/dev/null || echo 0)";;
+esac
 [ "$1" = "-d" ] && exec sleep 300
 printf '%s\n' "$@" > "$dir/args-$3"
 cat > "$dir/stdin-$3"
@@ -448,13 +452,12 @@ func TestLocalRulesHotReload(t *testing.T) {
 		return string(data)
 	}
 
-	// 内核没开：只存设置，不找内核、不写运行配置
+	// 开关关着：只存设置，不找内核、不写运行配置
 	mustSave(t, a, "early.example", localrules.MatchDomain, localrules.ActionDirect, "", false)
-	_, _ = a.Settings.Update(func(cur *store.Settings) error { cur.Enabled = true; return nil })
-	mustSave(t, a, "early2.example", localrules.MatchDomain, localrules.ActionDirect, "", false) // 开关开着但内核没在跑：同样
 	if ctl.count() != 0 || readConfig() != "" {
-		t.Fatalf("内核没开时不该热重载：%d 次", ctl.count())
+		t.Fatalf("开关关着时只存设置：%d 次 %q", ctl.count(), readConfig())
 	}
+	_, _ = a.Settings.Update(func(cur *store.Settings) error { cur.Enabled = true; return nil })
 
 	// 把假内核起起来（进程只是挂着，外部控制是上面的 httptest）
 	if err := a.Core.Start(ctx); err != nil {
@@ -506,17 +509,101 @@ func TestLocalRulesHotReload(t *testing.T) {
 	if _, applyErr, err := a.DeleteLocalRule(ctx, "suffix:openai.com"); err != nil || applyErr != nil {
 		t.Fatalf("%v %v", applyErr, err)
 	}
-	if ctl.count() != 4 || strings.Contains(readConfig(), "openai.com") || !strings.Contains(readConfig(), "DOMAIN,early2.example,DIRECT") {
+	if ctl.count() != 4 || strings.Contains(readConfig(), "openai.com") || !strings.Contains(readConfig(), "DOMAIN,early.example,DIRECT") {
 		t.Fatalf("删除后的运行配置不对（%d 次）：\n%s", ctl.count(), readConfig())
 	}
 	if st := a.Core.Status(); !st.Running || st.StartedAt != startedAt || st.Restarts != 0 {
 		t.Fatalf("内核不该被重启：%+v", st)
 	}
 
-	// 内核停了（开关还开着）：只存设置
-	a.Core.Stop()
-	mustSave(t, a, "late.example", localrules.MatchDomain, localrules.ActionDirect, "", false)
-	if ctl.count() != 4 {
-		t.Fatalf("内核停了不该热重载：%d 次", ctl.count())
+}
+
+// 开关开着但内核这会儿没在跑（崩了、监管在退避等重启）时改规则：新的运行配置要写盘——内核下次起来读的就是它；
+// 不能去找内核的控制接口，也不能在这里把内核拉起来。写盘前照「检查配置」的设置让内核试读，没通过不换。开关关着仍然只存设置
+func TestLocalRulesWhileCoreDown(t *testing.T) {
+	a, dir := newLocalRulesApp(t)
+	ctx := context.Background()
+	ctl := &fakeController{}
+	srv := httptest.NewServer(ctl)
+	defer srv.Close()
+	a.Core.API = strings.TrimPrefix(srv.URL, "http://")
+	configPath := a.Core.Paths.ConfigPath()
+	readConfig := func() string {
+		data, _ := os.ReadFile(configPath)
+		return string(data)
+	}
+	write := func(name, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	down := func(what string) {
+		t.Helper()
+		if ctl.count() != 0 {
+			t.Fatalf("%s：内核没在跑，不该找它的控制接口", what)
+		}
+		if st := a.Core.Status(); st.Running {
+			t.Fatalf("%s：不该把内核拉起来：%+v", what, st)
+		}
+	}
+
+	// 开关关着：只存设置
+	mustSave(t, a, "off.example", localrules.MatchDomain, localrules.ActionDirect, "", false)
+	if readConfig() != "" {
+		t.Fatal("开关关着时不该写运行配置")
+	}
+	down("开关关着")
+
+	// 开关开着、内核没在跑：落盘的运行配置里有新规则（连同之前存下的）
+	_, _ = a.Settings.Update(func(cur *store.Settings) error { cur.Enabled = true; return nil })
+	mustSave(t, a, "openai.com", localrules.MatchSuffix, localrules.ActionProxy, "AI", false)
+	cfg := readConfig()
+	if !strings.Contains(cfg, "DOMAIN-SUFFIX,openai.com,AI") || !strings.Contains(cfg, "DOMAIN,off.example,DIRECT") || !strings.Contains(cfg, "MATCH,节点选择") {
+		t.Fatalf("落盘的运行配置里应当有新规则：\n%s", cfg)
+	}
+	if strings.Index(cfg, "DOMAIN-SUFFIX,openai.com,AI") > strings.Index(cfg, "MATCH,节点选择") {
+		t.Fatal("本地规则应当排在订阅规则之前")
+	}
+	down("改规则")
+
+	// 规则行没变（指定的组不在当前订阅）：不重写
+	_ = os.WriteFile(configPath, []byte("sentinel"), 0o600)
+	mustSave(t, a, "abema.tv", localrules.MatchSuffix, localrules.ActionProxy, "日本", false)
+	if readConfig() != "sentinel" {
+		t.Fatal("规则行没变不该重写运行配置")
+	}
+
+	// 内核试读没通过：原因交回、运行配置不换，规则留在设置里
+	write("reply-test", `time="2026-12-02T00:00:00Z" level=fatal msg="Parse config error: 试读说的原因"`+"\n")
+	write("code-test", "1")
+	applyErr, err := a.SaveLocalRule(ctx, "bad.example", localrules.MatchDomain, localrules.ActionDirect, "", "", false)
+	if err != nil || applyErr == nil || !strings.Contains(applyErr.Error(), "试读说的原因") {
+		t.Fatalf("%v %v", applyErr, err)
+	}
+	if readConfig() != "sentinel" {
+		t.Fatal("试读没通过时不该换运行配置")
+	}
+	if _, ok := localrules.Find(a.Settings.Get().LocalRules, "domain:bad.example"); !ok {
+		t.Fatal("规则应当已经存进设置")
+	}
+
+	// 关掉「检查配置」：不试读，直接写盘（同 Apply）；删除同样写盘
+	_, _ = a.Settings.Update(func(cur *store.Settings) error { cur.TestProfile = false; return nil })
+	if _, applyErr, err := a.DeleteLocalRule(ctx, "suffix:openai.com"); err != nil || applyErr != nil {
+		t.Fatalf("%v %v", applyErr, err)
+	}
+	cfg = readConfig()
+	if strings.Contains(cfg, "openai.com") || !strings.Contains(cfg, "DOMAIN,bad.example,DIRECT") {
+		t.Fatalf("删除后的运行配置不对：\n%s", cfg)
+	}
+	down("删除")
+
+	// 没选订阅：生成不出运行配置，只存设置
+	_, _ = a.Settings.Update(func(cur *store.Settings) error { cur.Profile = ""; return nil })
+	_ = os.WriteFile(configPath, []byte("sentinel"), 0o600)
+	mustSave(t, a, "noprofile.example", localrules.MatchDomain, localrules.ActionReject, "", false)
+	if readConfig() != "sentinel" {
+		t.Fatal("没选订阅时不该写运行配置")
 	}
 }
