@@ -16,7 +16,7 @@ function target(m) {
 
 // 「这个域名走：直连 / 代理 ▾ / 拒绝」（同客户端连接详情里的那一组，规格 miaomiaowuC/Design/local-rules.md §2）。
 // 「代理」点开是代理组菜单：跟随主代理组，或指定一个组，选一项立刻保存。写进本地规则（与「本地规则」页是同一份），
-// 保存后内核按新配置重新启动
+// 内核在跑时热重载（不重启）：已建立的连接不受影响，之后的新连接起生效
 function RouteDialog({ target, view, onClose }) {
     const [suffix, setSuffix] = useState(true);
     const [menu, setMenu] = useState(false);
@@ -54,13 +54,13 @@ function RouteDialog({ target, view, onClose }) {
     const otherMode = mode && mode != 'rule' ? ({ global: '全局', direct: '直连' }[mode] || mode) : '';
     const note = error
         || (otherMode && `当前是${otherMode}模式，本地规则不生效（只在规则模式下生效）。`)
-        || '只在规则模式下生效，优先于订阅规则。保存后内核按新配置重新启动，现有连接会断开重连。';
+        || '只在规则模式下生效，优先于订阅规则；之后的新连接起生效。';
 
     return html`<${Dialog} title=${target.isIP ? '这个 IP 走' : '这个域名走'} onClose=${onClose}
         actions=${html`<${Button} kind="primary" onClick=${onClose}>完成<//>`}>
         <div class="route__value mono" title=${target.value}>${target.value}</div>
         ${!target.isIP && html`<${Segmented} full value=${suffix} onChange=${setSuffix} disabled=${busy}
-            options=${[[false, matchTitle.domain], [true, matchTitle.suffix]]} />`}
+            options=${[[true, matchTitle.suffix], [false, matchTitle.domain]]} />`}
         <div class="route__actions">
             ${['direct', 'proxy', 'reject'].map((action) => {
                 const on = exact?.action == action;
@@ -90,7 +90,7 @@ function RouteDialog({ target, view, onClose }) {
                     <${Button} small kind="danger" disabled=${busy} onClick=${() => run(() => deleteLocalRule(current))}>删除<//>`
                 : html`<div class="item__meta">还没有本地规则，按订阅规则分流</div>`}
         </div>
-        <p class=${error || otherMode ? 'error-text' : 'hint'}>${busy ? '正在保存并重新套用…' : note}</p>
+        <p class=${error || otherMode ? 'error-text' : 'hint'}>${busy ? '正在保存…' : note}</p>
     <//>`;
 }
 
@@ -141,13 +141,10 @@ export function Connections({ active, go }) {
         return () => clearInterval(t);
     }, [active, running]);
 
-    // 「选去向」的弹窗两种画面里都画（带 key，换画面时还是同一个）：保存规则时内核会重启一下，别让弹窗跟着消失
-    const dialog = routing && html`<${RouteDialog} key="route" target=${routing} view=${localRules} onClose=${() => setRouting(null)} />`;
-
     if (!running) {
-        return html`<div><${Card} title="连接">
+        return html`<${Card} title="连接">
             <div class="empty">内核没在运行。<br /><br /><${Button} kind="primary" onClick=${() => go('overview')}>去概览启动<//></div>
-        <//>${dialog}</div>`;
+        <//>`;
     }
 
     const close = async (id) => {
@@ -214,6 +211,6 @@ export function Connections({ active, go }) {
                         <button type="button" class="close-x" title="关闭这条连接" onClick=${() => close(c.id).catch((err) => toast(err.message, 'warn'))}>×</button>
                     </div>`;
                 })}</div>`}
-        ${dialog}
+        ${routing && html`<${RouteDialog} target=${routing} view=${localRules} onClose=${() => setRouting(null)} />`}
     </div>`;
 }

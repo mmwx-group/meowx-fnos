@@ -37,7 +37,7 @@ func call(t *testing.T, h http.Handler, method, path, body string) (int, map[str
 func TestLocalRulesAPI(t *testing.T) {
 	a, h := newTestServer(t)
 	code, out := call(t, h, "GET", "/api/local-rules", "")
-	if code != 200 || len(out["rules"].([]any)) != 0 || out["sync"].(map[string]any)["reason"] != "当前没有在用的订阅" || out["max"] != float64(1000) {
+	if code != 200 || len(out["rules"].([]any)) != 0 || out["sync"].(map[string]any)["reason"] != "登录主控后才能同步" || out["max"] != float64(1000) {
 		t.Fatalf("%d %v", code, out)
 	}
 	code, out = call(t, h, "PUT", "/api/local-rules", `{"input":"https://WWW.Example.com/a","match":"suffix","action":"direct","to_front":true}`)
@@ -79,8 +79,8 @@ func TestLocalRulesAPI(t *testing.T) {
 	if code != 200 || len(out["rules"].([]any)) != 0 || out["was_synced"] != false {
 		t.Fatalf("%d %v", code, out)
 	}
-	// 没有在用的订阅：预览回原因
-	if code, out = call(t, h, "POST", "/api/local-rules/preview", `{}`); code != 502 || out["error"] != "当前没有在用的订阅" {
+	// 没登录主控：预览回原因
+	if code, out = call(t, h, "POST", "/api/local-rules/preview", `{}`); code != 502 || out["error"] != "登录主控后才能同步" {
 		t.Fatalf("%d %v", code, out)
 	}
 }

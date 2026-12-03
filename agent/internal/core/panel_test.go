@@ -2,7 +2,10 @@ package core
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -102,5 +105,49 @@ func TestPanelInputFailure(t *testing.T) {
 	s.Paths.Binary = filepath.Join(dir, "nope")
 	if _, err := s.PanelInput(context.Background(), nil, "local-rules", "preview"); err == nil {
 		t.Fatal("内核不在应当报错")
+	}
+}
+
+// Reload：PUT /configs，配置原文放在 payload 里、不带 force（代理端口的监听不重建）、带外部控制的密钥；
+// 内核不认时把它说的原因原样交回；控制接口不通也是出错
+func TestReload(t *testing.T) {
+	var got struct {
+		method, path, query, auth, payload string
+	}
+	reject := ""
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Payload string `json:"payload"`
+			Path    string `json:"path"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		got.method, got.path, got.query, got.auth, got.payload = r.Method, r.URL.Path, r.URL.RawQuery, r.Header.Get("Authorization"), body.Payload
+		if reject != "" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(reject))
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	s := &Supervisor{API: strings.TrimPrefix(srv.URL, "http://"), Secret: "s3cret"}
+	config := "mode: rule\nrules:\n  - \"DOMAIN-SUFFIX,openai.com,🤖 AI\"\n"
+	if err := s.Reload(context.Background(), []byte(config)); err != nil {
+		t.Fatal(err)
+	}
+	if got.method != "PUT" || got.path != "/configs" || got.query != "" || got.auth != "Bearer s3cret" || got.payload != config {
+		t.Fatalf("%+v", got)
+	}
+	reject = `{"message":"proxy group[2]: 🤖 AI: not found"}`
+	if err := s.Reload(context.Background(), []byte(config)); err == nil || err.Error() != "proxy group[2]: 🤖 AI: not found" {
+		t.Fatalf("%v", err)
+	}
+	reject = "oops"
+	if err := s.Reload(context.Background(), []byte(config)); err == nil || !strings.Contains(err.Error(), "HTTP 400") {
+		t.Fatalf("%v", err)
+	}
+	srv.Close()
+	if err := s.Reload(context.Background(), []byte(config)); err == nil || !strings.Contains(err.Error(), "内核的控制接口不通") {
+		t.Fatalf("%v", err)
 	}
 }

@@ -1,7 +1,7 @@
 package app
 
 // 本地规则（规格 miaomiaowuC/Design/local-rules.md）：连接页「选去向」与「本地规则」页写的规则存在 settings.json 的 local_rules，
-// 生成运行配置时排在 po0 直连之后、混入设置的自定义规则之前（runcfg）；改了且内核开着就重新套用一次。
+// 生成运行配置时排在 po0 直连之后、混入设置的自定义规则之前（runcfg）；改了且内核在跑就让它热重载（不重启进程，已有连接不断）。
 // 同步到主控经 `meowx-core panel local-rules preview|sync`（内核只转发），同步状态存 /data/local-rules-sync.json。
 
 import (
@@ -34,9 +34,9 @@ type LocalRuleItem struct {
 // LocalRulesSyncInfo：能不能同步到主控、写进哪份订阅
 type LocalRulesSyncInfo struct {
 	Available bool   `json:"available"`
-	Reason    string `json:"reason,omitempty"` // 不能同步的原因
+	Reason    string `json:"reason,omitempty"` // 不能同步的原因（没登录主控、没有在用的订阅、不是这台主控的订阅、订阅没带订阅键）
 	Name      string `json:"name,omitempty"`   // 当前订阅的名字
-	Unsynced  int    `json:"unsynced"`
+	Unsynced  int    `json:"unsynced"`         // 能同步时才数
 }
 
 // LocalRulesView：GET /api/local-rules
@@ -61,14 +61,40 @@ func (a *App) localRuleGroups(s store.Settings) localrules.Groups {
 	return groups
 }
 
-// localRulesTarget：同步写进哪份订阅。reason 非空 = 现在不能同步（没有在用的订阅）；
-// scope 认「还是不是那份订阅」（主控主机|订阅键），没登录主控或订阅没带订阅键时为空——这两种情况能不能同步由内核说
+// localRulesTarget：同步写进哪份订阅（当前在用的那份）。reason 非空 = 现在不能同步，是给用户看的原因；
+// scope 认「还是不是那份订阅」（主控主机|订阅键），不能同步时为空
 func (a *App) localRulesTarget(s store.Settings) (p store.Profile, scope, reason string) {
 	p, ok := a.Profiles.Get(s.Profile)
-	if s.Profile == "" || !ok || p.URL == "" {
-		return store.Profile{}, "", "当前没有在用的订阅"
+	scope, reason = syncAvailability(a.panelHosts(), p, s.Profile != "" && ok)
+	return p, scope, reason
+}
+
+// syncAvailability：能不能把本地规则同步到主控，不用等预览时由内核说（原因的说法同 MeowX 客户端，顺序也一样）：
+// 没登录主控；没有在用的订阅（或是上传的本地文件）；在用的不是登录的这台主控的订阅；订阅没带订阅键（别家机场、旧主控）。
+// 「是不是这台主控的」与内核 local-rules 子命令同一个判法：订阅地址或主控给的实时通道地址的主机名等于主控地址或它的订阅域名；
+// 两个地址都认不出主机名时这里不拦，留给内核判断。
+func syncAvailability(panel store.PanelHosts, p store.Profile, active bool) (scope, reason string) {
+	base := hostName(panel.Base)
+	if base == "" {
+		return "", "登录主控后才能同步"
 	}
-	return p, localrules.Scope(hostName(a.panelHosts().Base), p.SubKey), ""
+	if !active || p.URL == "" {
+		return "", "当前没有在用的订阅"
+	}
+	known, mine := 0, false
+	for _, u := range []string{p.URL, p.RealtimeURL} {
+		if h := hostName(u); h != "" {
+			known++
+			mine = mine || h == base || h == hostName(panel.SubBase)
+		}
+	}
+	if known > 0 && !mine {
+		return "", "当前在用的不是登录的这台主控的订阅"
+	}
+	if p.SubKey == "" {
+		return "", "这份订阅没有带订阅标识：刷新一次订阅再试；仍然没有说明主控版本太旧"
+	}
+	return localrules.Scope(base, p.SubKey), ""
 }
 
 // 地址里的主机名（小写、不带端口）；认不出回空
@@ -91,7 +117,10 @@ func (a *App) LocalRulesView() LocalRulesView {
 	}
 	view := LocalRulesView{
 		Rules: make([]LocalRuleItem, 0, len(s.LocalRules)), MainGroup: groups.Main, Groups: groups.Selectable, Max: localrules.MaxCount,
-		Sync: LocalRulesSyncInfo{Available: reason == "", Reason: reason, Name: name, Unsynced: state.Unsynced(s.LocalRules, scope)},
+		Sync: LocalRulesSyncInfo{Available: reason == "", Reason: reason, Name: name},
+	}
+	if reason == "" { // 不能同步时不数「未同步」（界面也不显示每行的同步状态）
+		view.Sync.Unsynced = state.Unsynced(s.LocalRules, scope)
 	}
 	if view.Groups == nil {
 		view.Groups = []string{}
@@ -104,7 +133,7 @@ func (a *App) LocalRulesView() LocalRulesView {
 }
 
 // SaveLocalRule 新增 / 改一条。input 是用户输入（域名、网址或 IP，这里规范化）；replacing = 编辑前那条的 ID；
-// toFront = 已有的那条也挪到最前（连接页点的）。返回的 error 是输入的问题（没存）；applyErr 是「存了，但套用失败」。
+// toFront = 已有的那条也挪到最前（连接页点的）。返回的 error 是输入的问题（没存）；applyErr 是「存了，但内核没换上」。
 func (a *App) SaveLocalRule(ctx context.Context, input, match, action, group, replacing string, toFront bool) (applyErr, err error) {
 	rule, ok := localrules.Make(input, match, action, strings.TrimSpace(group))
 	if !ok {
@@ -139,8 +168,8 @@ func (a *App) DeleteLocalRule(ctx context.Context, id string) (wasSynced bool, a
 	return wasSynced, applyErr, err
 }
 
-// changeLocalRules 改规则表、存盘；生成出来的规则行变了且内核开着就重新套用（同保存混入设置）。
-// 规则行没变（比如加了一条暂不生效的）不用重启内核
+// changeLocalRules 改规则表、存盘；生成出来的规则行变了且内核在跑就热重载。
+// 规则行没变（比如加了一条暂不生效的）、内核没开：只存设置
 func (a *App) changeLocalRules(ctx context.Context, fn func([]localrules.Rule) ([]localrules.Rule, error)) (applyErr, err error) {
 	before := a.Settings.Get()
 	saved, err := a.Settings.Update(func(cur *store.Settings) error {
@@ -154,14 +183,44 @@ func (a *App) changeLocalRules(ctx context.Context, fn func([]localrules.Rule) (
 	if err != nil {
 		return nil, err
 	}
-	if !saved.Enabled {
+	if !saved.Enabled || !a.Core.Status().Running {
 		return nil, nil
 	}
 	groups := a.localRuleGroups(saved)
 	if slices.Equal(localrules.Lines(before.LocalRules, groups), localrules.Lines(saved.LocalRules, groups)) {
 		return nil, nil
 	}
-	return a.Apply(ctx), nil
+	return a.reloadConfig(ctx), nil
+}
+
+// reloadConfig 按当前设置重新生成运行配置，让正在跑的内核热重载（core.Supervisor.Reload：不重启进程，监听端口 / TUN 不重建，
+// 已有连接不断），只给本地规则用——别的设置照旧走 Apply（重启内核）。
+// 内核先整份解析新配置，不认就原样不动、把原因交回来：这时磁盘上的 config.yaml 也不换（内核日后自己重启读到的仍是能用的那份），
+// 规则留在设置里，下次套用时再生效。内核换上之后才把新配置落盘。期间内核没在跑了（被别处停掉）就什么都不做
+func (a *App) reloadConfig(ctx context.Context) error {
+	a.applyMu.Lock()
+	defer a.applyMu.Unlock()
+	s := a.Settings.Get()
+	if !s.Enabled || !a.Core.Status().Running {
+		return nil
+	}
+	profile, err := os.ReadFile(a.Profiles.Path(s.Profile))
+	if err != nil {
+		return fmt.Errorf("读订阅内容：%w", err)
+	}
+	cfg, err := a.buildConfig(profile)
+	if err != nil {
+		return err
+	}
+	if err := a.Core.Reload(ctx, cfg); err != nil {
+		a.Log.Add("agent", "本地规则没能套用（运行中的配置保持不变）："+err.Error())
+		return err
+	}
+	if err := store.WriteFileAtomic(a.Core.Paths.ConfigPath(), cfg, 0o600); err != nil {
+		return err
+	}
+	a.Log.Add("agent", "本地规则已更新，内核已重新载入配置")
+	return nil
 }
 
 // ---------- 同步到主控 ----------

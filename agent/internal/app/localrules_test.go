@@ -3,19 +3,24 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/mmwx-group/meowx-fnos/agent/internal/localrules"
 	"github.com/mmwx-group/meowx-fnos/agent/internal/store"
 )
 
-// 假内核：`panel local-rules <cmd> …` 的参数与标准输入记到 args-<cmd> / stdin-<cmd>，按 reply-<cmd> / code-<cmd> 应答
+// 假内核：`panel local-rules <cmd> …` 的参数与标准输入记到 args-<cmd> / stdin-<cmd>，按 reply-<cmd> / code-<cmd> 应答；
+// 当成内核进程起（-d …）时只是挂着，外部控制由测试里的 httptest 服务扮演
 const fakeLocalRulesCore = `#!/bin/sh
 dir="$(dirname "$0")"
+[ "$1" = "-d" ] && exec sleep 300
 printf '%s\n' "$@" > "$dir/args-$3"
 cat > "$dir/stdin-$3"
 cat "$dir/reply-$3"
@@ -132,13 +137,16 @@ func TestLocalRulesView(t *testing.T) {
 	if len(a.Settings.Get().LocalRules) != 3 {
 		t.Fatal("没删掉")
 	}
-	// 换成别家机场的订阅：组跟着变，指定的组不在了
+	// 换成别家机场的订阅：组跟着变，指定的组不在了；不能同步，写原因，不数未同步
 	_, _ = a.Settings.Update(func(cur *store.Settings) error { cur.Profile = "p2"; return nil })
 	v = a.LocalRulesView()
 	if v.MainGroup != "机场" || v.Sync.Name != "airport.example" || v.Rules[0].Target != "机场" {
 		t.Fatalf("%+v", v)
 	}
-	// 没有在用的订阅：不能同步，写原因
+	if v.Sync.Available || v.Sync.Reason != "当前在用的不是登录的这台主控的订阅" || v.Sync.Unsynced != 0 {
+		t.Fatalf("%+v", v.Sync)
+	}
+	// 没有在用的订阅：不能同步，写原因；预览也不去调内核
 	_, _ = a.Settings.Update(func(cur *store.Settings) error { cur.Profile = ""; return nil })
 	v = a.LocalRulesView()
 	if v.Sync.Available || v.Sync.Reason != "当前没有在用的订阅" || v.MainGroup != "" || v.Rules[0].Inactive != "当前订阅没有代理组，暂不生效" {
@@ -146,6 +154,44 @@ func TestLocalRulesView(t *testing.T) {
 	}
 	if _, err := a.PreviewLocalRules(ctx, ""); err == nil || err.Error() != "当前没有在用的订阅" {
 		t.Fatalf("%v", err)
+	}
+}
+
+// 同步可用性：不用等预览时由内核说。原因的说法与先后同 MeowX 客户端；「是不是这台主控的」同内核的判法
+func TestSyncAvailability(t *testing.T) {
+	panel := store.PanelHosts{Base: "https://Panel.Example:8443", SubBase: "https://sub.panel.example"}
+	const (
+		notLoggedIn = "登录主控后才能同步"
+		noProfile   = "当前没有在用的订阅"
+		notMine     = "当前在用的不是登录的这台主控的订阅"
+		noSubKey    = "这份订阅没有带订阅标识：刷新一次订阅再试；仍然没有说明主控版本太旧"
+	)
+	cases := []struct {
+		name   string
+		panel  store.PanelHosts
+		p      store.Profile
+		active bool
+		scope  string
+		reason string
+	}{
+		{"主控地址上的订阅", panel, store.Profile{URL: "https://panel.example/x/abc", SubKey: "pkg:27"}, true, "panel.example|pkg:27", ""},
+		{"订阅域名上的订阅", panel, store.Profile{URL: "https://SUB.panel.example/x/abc", SubKey: "file:a.yaml"}, true, "panel.example|file:a.yaml", ""},
+		{"订阅挂在别的域名、实时通道地址是主控", panel, store.Profile{URL: "https://cdn.example.net/x/abc", RealtimeURL: "https://panel.example", SubKey: "pkg:1"}, true, "panel.example|pkg:1", ""},
+		{"没登录", store.PanelHosts{}, store.Profile{URL: "https://panel.example/x/abc", SubKey: "pkg:27"}, true, "", notLoggedIn},
+		{"没登录也没订阅", store.PanelHosts{}, store.Profile{}, false, "", notLoggedIn},
+		{"没有在用的订阅", panel, store.Profile{}, false, "", noProfile},
+		{"上传的本地文件", panel, store.Profile{Name: "local"}, true, "", noProfile},
+		{"别家机场", panel, store.Profile{URL: "https://airport.example/sub?token=x"}, true, "", notMine},
+		{"别的妙妙屋X主控（有订阅键但不是这台）", panel, store.Profile{URL: "https://other.example/x/abc", RealtimeURL: "https://other.example", SubKey: "pkg:27"}, true, "", notMine},
+		{"从账户导入但主机名对不上（内核也会拒）", panel, store.Profile{URL: "https://old-sub.example/x/abc", FromPanel: true, SubKey: "pkg:27"}, true, "", notMine},
+		{"旧主控：没带订阅键", panel, store.Profile{URL: "https://panel.example/api/clash/subscribe?token=x"}, true, "", noSubKey},
+		{"地址认不出主机名：不拦，留给内核", panel, store.Profile{URL: "not a url", SubKey: "pkg:3"}, true, "panel.example|pkg:3", ""},
+	}
+	for _, c := range cases {
+		scope, reason := syncAvailability(c.panel, c.p, c.active)
+		if scope != c.scope || reason != c.reason {
+			t.Errorf("%s：scope=%q reason=%q，应当是 %q %q", c.name, scope, reason, c.scope, c.reason)
+		}
 	}
 }
 
@@ -230,12 +276,15 @@ func TestLocalRulesSync(t *testing.T) {
 	if v := a.LocalRulesView(); v.Rules[0].Synced || v.Sync.Unsynced != 2 {
 		t.Fatalf("%+v", v.Sync)
 	}
-	// 换了订阅：都算未同步；换回来还认
+	// 换成别家机场的订阅：不能同步，每条都不算已同步；换回来还认
 	_, _ = a.Settings.Update(func(cur *store.Settings) error { cur.Profile = "p2"; return nil })
-	if v := a.LocalRulesView(); v.Sync.Unsynced != 3 {
-		t.Fatalf("%+v", v.Sync)
+	if v := a.LocalRulesView(); v.Sync.Available || v.Sync.Unsynced != 0 || v.Rules[2].Synced {
+		t.Fatalf("%+v", v)
 	}
 	_, _ = a.Settings.Update(func(cur *store.Settings) error { cur.Profile = "p1"; return nil })
+	if v := a.LocalRulesView(); v.Sync.Unsynced != 2 || !v.Rules[2].Synced {
+		t.Fatalf("%+v", v.Sync)
+	}
 
 	// 删掉一条已同步的：知道它同步过；选「也从主控删掉」= 只带 remove 的 sync
 	synced, _, err := a.DeleteLocalRule(ctx, "domain:a.example")
@@ -308,7 +357,7 @@ func TestLocalRulesSyncErrors(t *testing.T) {
 	if err := a.RemoveRemoteLocalRule(ctx, localrules.Rule{Match: "domain", Value: "a.example"}); err == nil || err.Error() != "写入失败" {
 		t.Fatalf("%v", err)
 	}
-	// 订阅没带订阅键：不传 --sub-key，由内核说原因
+	// 订阅没带订阅键（旧主控）：直接说原因，不去调内核
 	idx := filepath.Join(dir, "profiles", "index.json")
 	data, _ := os.ReadFile(idx)
 	_ = os.WriteFile(idx, []byte(strings.Replace(string(data), `"sub_key":"pkg:27",`, "", 1)), 0o600)
@@ -316,11 +365,158 @@ func TestLocalRulesSyncErrors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fakeReply(t, dir, "preview", `{"success":false,"error":"这份订阅没有带订阅标识：刷新一次订阅再试；仍然没有说明主控版本太旧"}`, "1")
+	_ = os.Remove(filepath.Join(dir, "args-preview"))
 	if _, err := b.PreviewLocalRules(ctx, ""); err == nil || !strings.HasPrefix(err.Error(), "这份订阅没有带订阅标识") {
 		t.Fatalf("%v", err)
 	}
-	if got := fakeRead(t, dir, "args-preview"); strings.Contains(got, "--sub-key") || !strings.Contains(got, "--sub-url\nhttps://sub.panel.example/x/abc\n") {
+	if v := b.LocalRulesView(); v.Sync.Available || !strings.HasPrefix(v.Sync.Reason, "这份订阅没有带订阅标识") {
+		t.Fatalf("%+v", v.Sync)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "args-preview")); err == nil {
+		t.Fatal("判断得出不能同步时不该调内核")
+	}
+	// 判断不了的（两个地址都认不出主机名）：照常调内核，原因用它说的原文
+	_ = os.WriteFile(idx, []byte(`[{"id":"p1","name":"Pro","url":"not a url","sub_key":"pkg:27"}]`), 0o600)
+	c, err := New("test", dir, filepath.Join(dir, "meowx-core"), "/nonexistent", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fakeReply(t, dir, "preview", `{"success":false,"error":"当前在用的不是登录的这台主控的订阅"}`, "1")
+	if _, err := c.PreviewLocalRules(ctx, ""); err == nil || err.Error() != "当前在用的不是登录的这台主控的订阅" {
+		t.Fatalf("%v", err)
+	}
+	if got := fakeRead(t, dir, "args-preview"); !strings.Contains(got, "--sub-key\npkg:27\n--sub-url\nnot a url\n") {
 		t.Fatalf("%q", got)
+	}
+}
+
+// 假的内核外部控制：GET /version 回 200；PUT /configs 记下 payload，reject 非空时回 400 + 这句原因
+type fakeController struct {
+	mu       sync.Mutex
+	payloads []string
+	reject   string
+}
+
+func (f *fakeController) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodPut && r.URL.Path == "/configs" {
+		var body struct {
+			Payload string `json:"payload"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		f.mu.Lock()
+		f.payloads = append(f.payloads, body.Payload)
+		reject := f.reject
+		f.mu.Unlock()
+		if reject != "" {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]string{"message": reject})
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+func (f *fakeController) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.payloads)
+}
+
+func (f *fakeController) last() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.payloads) == 0 {
+		return ""
+	}
+	return f.payloads[len(f.payloads)-1]
+}
+
+// 改本地规则 = 热重载：内核在跑时把新配置交给它（不重启进程），它换上了才落盘；规则行没变不打扰内核；
+// 内核不认新配置时原因原样交回、磁盘上的运行配置不换、内核照旧在跑；内核没开只存设置
+func TestLocalRulesHotReload(t *testing.T) {
+	a, _ := newLocalRulesApp(t)
+	ctx := context.Background()
+	ctl := &fakeController{}
+	srv := httptest.NewServer(ctl)
+	defer srv.Close()
+	a.Core.API = strings.TrimPrefix(srv.URL, "http://")
+	configPath := a.Core.Paths.ConfigPath()
+	readConfig := func() string {
+		data, _ := os.ReadFile(configPath)
+		return string(data)
+	}
+
+	// 内核没开：只存设置，不找内核、不写运行配置
+	mustSave(t, a, "early.example", localrules.MatchDomain, localrules.ActionDirect, "", false)
+	_, _ = a.Settings.Update(func(cur *store.Settings) error { cur.Enabled = true; return nil })
+	mustSave(t, a, "early2.example", localrules.MatchDomain, localrules.ActionDirect, "", false) // 开关开着但内核没在跑：同样
+	if ctl.count() != 0 || readConfig() != "" {
+		t.Fatalf("内核没开时不该热重载：%d 次", ctl.count())
+	}
+
+	// 把假内核起起来（进程只是挂着，外部控制是上面的 httptest）
+	if err := a.Core.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer a.Core.Stop()
+	startedAt := a.Core.Status().StartedAt
+
+	mustSave(t, a, "openai.com", localrules.MatchSuffix, localrules.ActionProxy, "AI", false)
+	if ctl.count() != 1 || !strings.Contains(ctl.last(), "DOMAIN-SUFFIX,openai.com,AI") || !strings.Contains(ctl.last(), "DOMAIN,early.example,DIRECT") {
+		t.Fatalf("应当把带新规则的整份配置交给内核：%d 次\n%s", ctl.count(), ctl.last())
+	}
+	if readConfig() != ctl.last() {
+		t.Fatal("内核换上之后，磁盘上的运行配置应当就是交给它的那份")
+	}
+
+	// 规则行没变（指定的组不在当前订阅，暂不生效）：不打扰内核
+	mustSave(t, a, "abema.tv", localrules.MatchSuffix, localrules.ActionProxy, "日本", false)
+	if ctl.count() != 1 {
+		t.Fatalf("规则行没变不该热重载：%d 次", ctl.count())
+	}
+
+	// 内核不认：原因原样交回，设置里留着，磁盘上的运行配置不换
+	good := readConfig()
+	ctl.mu.Lock()
+	ctl.reject = "rules[0] [DOMAIN,bad.example,DIRECT] error: 内核说的原因"
+	ctl.mu.Unlock()
+	applyErr, err := a.SaveLocalRule(ctx, "bad.example", localrules.MatchDomain, localrules.ActionDirect, "", "", false)
+	if err != nil || applyErr == nil || applyErr.Error() != "rules[0] [DOMAIN,bad.example,DIRECT] error: 内核说的原因" {
+		t.Fatalf("%v %v", applyErr, err)
+	}
+	if ctl.count() != 2 || readConfig() != good {
+		t.Fatal("内核不认时磁盘上的运行配置不该换")
+	}
+	if _, ok := localrules.Find(a.Settings.Get().LocalRules, "domain:bad.example"); !ok {
+		t.Fatal("规则应当已经存进设置")
+	}
+	if a.LastError() != "" {
+		t.Fatalf("热重载失败不算内核出错：%q", a.LastError())
+	}
+
+	// 删除同样走热重载；全程是同一个内核进程（没有重启过）
+	ctl.mu.Lock()
+	ctl.reject = ""
+	ctl.mu.Unlock()
+	if _, applyErr, err := a.DeleteLocalRule(ctx, "domain:bad.example"); err != nil || applyErr != nil {
+		t.Fatalf("%v %v", applyErr, err)
+	}
+	if _, applyErr, err := a.DeleteLocalRule(ctx, "suffix:openai.com"); err != nil || applyErr != nil {
+		t.Fatalf("%v %v", applyErr, err)
+	}
+	if ctl.count() != 4 || strings.Contains(readConfig(), "openai.com") || !strings.Contains(readConfig(), "DOMAIN,early2.example,DIRECT") {
+		t.Fatalf("删除后的运行配置不对（%d 次）：\n%s", ctl.count(), readConfig())
+	}
+	if st := a.Core.Status(); !st.Running || st.StartedAt != startedAt || st.Restarts != 0 {
+		t.Fatalf("内核不该被重启：%+v", st)
+	}
+
+	// 内核停了（开关还开着）：只存设置
+	a.Core.Stop()
+	mustSave(t, a, "late.example", localrules.MatchDomain, localrules.ActionDirect, "", false)
+	if ctl.count() != 4 {
+		t.Fatalf("内核停了不该热重载：%d 次", ctl.count())
 	}
 }

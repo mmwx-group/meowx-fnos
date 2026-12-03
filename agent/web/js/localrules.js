@@ -75,7 +75,7 @@ const keep = (res) => {
 
 export const loadLocalRules = async () => keep(await get('/local-rules'));
 
-// body：{ input, match, action, group?, replacing?: {match, value}, to_front? }。回包的 error = 存了但应用失败
+// body：{ input, match, action, group?, replacing?: {match, value}, to_front? }。回包的 error = 存了但内核没换上（原因是内核说的）
 export const saveLocalRule = async (body) => keep(await put('/local-rules', body));
 
 // 回包的 was_synced = 删掉的这条同步过

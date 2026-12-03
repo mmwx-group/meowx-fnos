@@ -11,7 +11,7 @@ import (
 	"github.com/mmwx-group/meowx-fnos/agent/internal/localrules"
 )
 
-// 回整份视图；applyErr = 存了但套用失败（同 PUT /api/settings：200 + error）
+// 回整份视图；applyErr = 存了但内核没换上（同 PUT /api/settings：200 + error，原因是内核说的原文）
 func (s *Server) writeLocalRules(w http.ResponseWriter, applyErr error, extra map[string]any) {
 	view := s.App.LocalRulesView()
 	out := map[string]any{"rules": view.Rules, "main_group": view.MainGroup, "groups": view.Groups, "max": view.Max, "sync": view.Sync}
@@ -25,13 +25,14 @@ func (s *Server) writeLocalRules(w http.ResponseWriter, applyErr error, extra ma
 }
 
 // GET /api/local-rules：规则（带规则文本、实际目标、不生效的原因、同步了没有）、主代理组、可以指定的代理组、能不能同步到主控
+// （不能时带原因：没登录主控、没有在用的订阅、在用的不是登录的这台主控的订阅、订阅没带订阅键）
 func (s *Server) localRules(w http.ResponseWriter, r *http.Request) {
 	s.writeLocalRules(w, nil, nil)
 }
 
 // PUT /api/local-rules {"input","match","action","group"?,"replacing"?: {"match","value"},"to_front"?}：新增 / 改一条。
 // input 是用户输入（域名、网址或 IP），控制服务规范化；同一个（匹配方式, 值）已有就原地改去向，否则放最前。
-// 规则行变了且内核开着就重新套用。回整份视图
+// 规则行变了且内核在跑就让它热重载（不重启内核，已有连接不断）。回整份视图
 func (s *Server) localRuleSave(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Input     string `json:"input"`
@@ -72,7 +73,7 @@ func (s *Server) localRuleDelete(w http.ResponseWriter, r *http.Request) {
 }
 
 // POST /api/local-rules/preview {"on_missing": "skip"|"main"}：向主控预览（只算不写）。
-// 回 {reply: 主控的应答原样, can_write, can_sync, digest}；不能同步的原因（没登录、不是这台主控的订阅、内核 / 主控太旧…）回 502 + error
+// 回 {reply: 主控的应答原样, can_write, can_sync, digest}；不能同步（视图里那几种原因，或内核 / 主控说的：内核 / 主控太旧、登录失效…）回 502 + error
 func (s *Server) localRulesPreview(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		OnMissing string `json:"on_missing"`

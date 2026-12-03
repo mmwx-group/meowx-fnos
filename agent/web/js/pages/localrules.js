@@ -7,7 +7,7 @@ import { Card, Button, Field, Segmented, Select, Dialog } from '../ui.js';
 import { stripPeriod } from '../util.js';
 import { matchTitle, actionTitle, destText, destClass, looksLikeIP, loadLocalRules, saveLocalRule, deleteLocalRule } from '../localrules.js';
 
-// 存了之后的提示：内核开着时规则行变了会重新套用，套用失败时运行中的配置不动
+// 存了之后的提示：内核在跑时规则行变了会让它热重载（不重启），内核不认新配置时运行中的配置不动
 function toastSaved(res, text) {
     if (res?.error) {
         toast(`已保存，但应用失败：${stripPeriod(res.error)}。运行中的配置保持不变。`, 'warn');
@@ -53,7 +53,7 @@ function RuleEditor({ rule, view, onClose }) {
         <div class="section-title">匹配方式</div>
         ${isIP
             ? html`<p class="hint">输入的是 IP，按 IP 匹配</p>`
-            : html`<${Segmented} full value=${suffix} onChange=${setSuffix} options=${[[false, matchTitle.domain], [true, matchTitle.suffix]]} />
+            : html`<${Segmented} full value=${suffix} onChange=${setSuffix} options=${[[true, matchTitle.suffix], [false, matchTitle.domain]]} />
                 <p class="hint">${suffix ? 'example.com 与它的所有子域名（DOMAIN-SUFFIX）' : '只匹配这一个域名（DOMAIN）'}</p>`}
         <div class="section-title">动作</div>
         <${Segmented} full value=${action} onChange=${setAction} options=${['direct', 'proxy', 'reject'].map((a) => [a, actionTitle[a]])} />
@@ -261,6 +261,7 @@ export function LocalRules({ active }) {
             setRemoved(rule);
         }
     };
+    // 不能同步（没登录主控、不是这台主控的订阅…）时只写原因，不数未同步、每行也不标同步状态
     const syncLine = !sync.available ? sync.reason
         : rules.length == 0 ? ''
             : sync.unsynced == 0 ? `都已同步到「${sync.name}」` : `${sync.unsynced} 条未同步 · 写进「${sync.name}」`;
@@ -284,8 +285,8 @@ export function LocalRules({ active }) {
                 : html`<div class="list">${rules.map((rule) => html`<div class="item can-wrap" key=${rule.match + ':' + rule.value}>
                     <div class="item__main">
                         <div class="item__mono" title=${rule.value}>${rule.value}</div>
-                        <div class="item__meta">${matchTitle[rule.match] || rule.match} · <span
-                            class=${'sync-state' + (rule.synced ? ' is-synced' : '')}>${rule.synced ? '已同步' : '未同步'}</span> · <span class="mono">${rule.text}</span></div>
+                        <div class="item__meta">${matchTitle[rule.match] || rule.match} · ${sync.available && html`<span
+                            class=${'sync-state' + (rule.synced ? ' is-synced' : '')}>${rule.synced ? '已同步' : '未同步'}</span> · `}<span class="mono">${rule.text}</span></div>
                         ${rule.inactive && html`<div class="item__meta error-text">${rule.inactive}</div>`}
                     </div>
                     <span class=${'dest ' + destClass(rule)} title=${rule.target ? `${rule.text},${rule.target}` : rule.inactive}>${destText(rule, view.main_group)}</span>
@@ -294,7 +295,7 @@ export function LocalRules({ active }) {
                         <${Button} small kind="danger" onClick=${() => remove(rule)}>删除<//>
                     </div>
                 </div>`)}</div>`}
-            <p class="hint">只在规则模式下生效，排在订阅规则之前（阻止 QUIC 与 po0 直连之后、「混入设置」的自定义规则之前）；从上往下匹配，新加的在最前。「代理」可以跟随订阅的主代理组，也可以指定一个代理组；指定的组不在当前订阅里时这条暂不生效。改动保存后内核按新配置重新启动，现有连接会断开重连。也可以在「连接」页点一条连接的「选去向」直接设置。</p>
+            <p class="hint">只在规则模式下生效，排在订阅规则之前（阻止 QUIC 与 po0 直连之后、「混入设置」的自定义规则之前）；从上往下匹配，新加的在最前。「代理」可以跟随订阅的主代理组，也可以指定一个代理组；指定的组不在当前订阅里时这条暂不生效。内核运行中即时生效，已建立的连接不受影响。也可以在「连接」页点一条连接的「选去向」直接设置。</p>
         <//>
 
         ${editing && html`<${RuleEditor} rule=${editing.rule} view=${view} onClose=${() => setEditing(null)} />`}
