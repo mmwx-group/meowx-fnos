@@ -67,6 +67,9 @@ type Supervisor struct {
 	lastErr   string
 	done      chan struct{}
 	restarts  int
+	// epoch 每次 Start / Stop 加一。内核崩了之后的重启要先退避一段，这期间用户又启动 / 停止过的话，
+	// 退避到点的那次重启就过时了（epoch 对不上），作罢——以前它只看 want，退避期间 Start 过一次就会再起第二个内核
+	epoch int
 }
 
 type Status struct {
@@ -92,17 +95,21 @@ func (s *Supervisor) Start(ctx context.Context) error {
 	s.mu.Lock()
 	s.want = true
 	s.restarts = 0
+	s.epoch++
+	epoch := s.epoch
 	s.mu.Unlock()
-	if err := s.spawn(); err != nil {
+	if err := s.spawn(epoch); err != nil {
 		return err
 	}
 	return s.waitReady(ctx, 30*time.Second)
 }
 
-func (s *Supervisor) spawn() error {
+// spawn 起一个内核进程。epoch 是发起这次启动时的代数：已经不是当前这一代（期间又 Start / Stop 过）、
+// 用户不要它跑了、或者已经有一个在跑，都不起。
+func (s *Supervisor) spawn(epoch int) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.want {
+	if !s.want || s.epoch != epoch || s.cmd != nil {
 		return nil
 	}
 	cmd := exec.Command(s.Paths.Binary, "-d", s.Paths.HomeDir, "-f", s.Paths.ConfigPath())
@@ -137,6 +144,7 @@ func (s *Supervisor) spawn() error {
 			s.restarts++
 		}
 		restarts := s.restarts
+		epoch := s.epoch
 		s.mu.Unlock()
 		close(done)
 		if want {
@@ -147,7 +155,7 @@ func (s *Supervisor) spawn() error {
 				delay = time.Minute
 			}
 			time.Sleep(delay)
-			_ = s.spawn()
+			_ = s.spawn(epoch)
 		}
 	}()
 	return nil
@@ -165,6 +173,7 @@ func (s *Supervisor) pump(r io.Reader) {
 func (s *Supervisor) Stop() {
 	s.mu.Lock()
 	s.want = false
+	s.epoch++
 	cmd, done := s.cmd, s.done
 	s.mu.Unlock()
 	if cmd == nil || cmd.Process == nil {
