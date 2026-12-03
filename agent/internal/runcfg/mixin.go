@@ -1,6 +1,6 @@
 // Package runcfg：把订阅档 + 设置合成内核的运行配置（同 OpenWrt 版的 mixin.uc + meowx.init 的 mixin_profile）。
 //
-// 顺序：订阅原文 → 盖上设置组成的混入（空值不盖）→ 规则前面插 阻止 QUIC / po0 直连 / 自定义规则 → 盖上「额外混入」YAML
+// 顺序：订阅原文 → 盖上设置组成的混入（空值不盖）→ 规则前面插 阻止 QUIC / po0 直连 / 本地规则 / 自定义规则 → 盖上「额外混入」YAML
 // （其中 meowx-proxies / meowx-proxy-groups / meowx-rules 三个键插到对应列表最前，同 OpenWrt 版）→ 控制服务自己要的项（外部控制、TUN）。
 package runcfg
 
@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/mmwx-group/meowx-fnos/agent/internal/localrules"
 	"github.com/mmwx-group/meowx-fnos/agent/internal/proxyserver"
 	"github.com/mmwx-group/meowx-fnos/agent/internal/store"
 	"gopkg.in/yaml.v3"
@@ -39,11 +40,22 @@ type ProxyServers struct {
 	Known []string // 上一轮经内核解析出来的地址（域名节点的），一并写进 route-exclude-address
 }
 
-// Build 生成运行配置
-func Build(profile []byte, in Inputs) ([]byte, error) {
+// 本地规则在规则列表里的占位：生成规则行要看最终的代理组与兜底规则（额外混入可能加组、改规则），
+// 所以先占住「po0 直连之后、自定义规则之前」这个位置，额外混入合并完再换成真正的规则行
+const localRulesSlot = "\x00meowx-local-rules"
+
+// LocalRuleGroups：订阅 + 设置合成之后的代理组（本地规则页 / 连接页选组、判断一条规则生不生效用）——
+// 与 Build 生成本地规则行时看的是同一份
+func LocalRuleGroups(profile []byte, in Inputs) (localrules.Groups, error) {
+	_, groups, err := assemble(profile, in)
+	return groups, err
+}
+
+// assemble：订阅 + 混入 + 规则前缀 + 额外混入 + 喵窝版节点（Build 的前半），连同这份配置里的代理组
+func assemble(profile []byte, in Inputs) (map[string]any, localrules.Groups, error) {
 	cfg := map[string]any{}
 	if err := yaml.Unmarshal(profile, &cfg); err != nil {
-		return nil, fmt.Errorf("订阅不是合法的 YAML：%w", err)
+		return nil, localrules.Groups{}, fmt.Errorf("订阅不是合法的 YAML：%w", err)
 	}
 	if cfg == nil {
 		cfg = map[string]any{}
@@ -57,13 +69,16 @@ func Build(profile []byte, in Inputs) ([]byte, error) {
 	mixin := buildMixin(in)
 	merge(cfg, mixin)
 
-	// 规则前面插：阻止 QUIC → po0 直连 → 自定义（同 mixin.uc 的 meowx-rules 顺序）
+	// 规则前面插：阻止 QUIC → po0 直连 → 本地规则 → 自定义（同 mixin.uc 的 meowx-rules 顺序）
 	var prefix []any
 	if in.Settings.Mixin.BlockQUIC {
 		prefix = append(prefix, "AND,((NETWORK,UDP),(DST-PORT,443)),REJECT")
 	}
 	for _, r := range po0Rules(in.Po0ReportURLs) {
 		prefix = append(prefix, r)
+	}
+	if len(in.Settings.LocalRules) > 0 {
+		prefix = append(prefix, localRulesSlot)
 	}
 	for _, r := range in.Settings.Mixin.Rules {
 		if r = strings.TrimSpace(r); r != "" {
@@ -78,7 +93,7 @@ func Build(profile []byte, in Inputs) ([]byte, error) {
 	if extra := strings.TrimSpace(in.Settings.Mixin.Extra); extra != "" {
 		ext := map[string]any{}
 		if err := yaml.Unmarshal([]byte(extra), &ext); err != nil {
-			return nil, fmt.Errorf("额外混入的 YAML 写错了：%w", err)
+			return nil, localrules.Groups{}, fmt.Errorf("额外混入的 YAML 写错了：%w", err)
 		}
 		for key, target := range map[string]string{"meowx-proxies": "proxies", "meowx-proxy-groups": "proxy-groups", "meowx-rules": "rules"} {
 			if list, ok := ext[key].([]any); ok {
@@ -92,6 +107,32 @@ func Build(profile []byte, in Inputs) ([]byte, error) {
 
 	// 喵窝版节点：生效时走 tailscale0，不生效时摘掉（额外混入之后做：那里加的组引用了它们也一并摘）
 	applyMeshNodes(cfg, in.MeshDirect, MeshInterface)
+
+	// 本地规则：占位换成规则行。指定的组不在这份配置里的不出行（内核遇到指向不存在的目标的规则会拒载整份配置）。
+	// 不看出站模式：全局 / 直连模式下内核本来就不走规则，而模式可以在运行中切回规则（概览页，不重启内核），规则得一直在
+	groups := localrules.GroupsOf(cfg)
+	if rules, ok := cfg["rules"].([]any); ok {
+		out := make([]any, 0, len(rules))
+		for _, r := range rules {
+			if r != localRulesSlot {
+				out = append(out, r)
+				continue
+			}
+			for _, line := range localrules.Lines(in.Settings.LocalRules, groups) {
+				out = append(out, line)
+			}
+		}
+		cfg["rules"] = out
+	}
+	return cfg, groups, nil
+}
+
+// Build 生成运行配置
+func Build(profile []byte, in Inputs) ([]byte, error) {
+	cfg, _, err := assemble(profile, in)
+	if err != nil {
+		return nil, err
+	}
 
 	// 控制服务自己要的，最后写、谁也盖不掉
 	cfg["external-controller"] = in.APIListen

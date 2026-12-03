@@ -302,3 +302,40 @@ func (s *Supervisor) Panel(ctx context.Context, args ...string) (json.RawMessage
 	}
 	return json.RawMessage(out), nil
 }
+
+// PanelError：panel 子命令以非 0 退出时内核写的出错对象（{"success":false,"error":…,"http_status"?}）
+type PanelError struct {
+	Msg        string
+	HTTPStatus int // 主控回的状态码（内核给了才有）
+}
+
+func (e *PanelError) Error() string { return e.Msg }
+
+// PanelInput 调 `meowx-core panel …`，stdin 作为它的标准输入（请求体走标准输入的子命令，如 local-rules preview|sync）。
+// 与 Panel 不同：退出码 0 时输出原样交回，哪怕里面的 success 是 false——原因在应答的其它字段里（subscription.reason…），
+// 由调用方看；退出码非 0 时回 *PanelError。
+func (s *Supervisor) PanelInput(ctx context.Context, stdin []byte, args ...string) (json.RawMessage, error) {
+	if err := os.MkdirAll(s.Paths.Panel, 0o700); err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, s.Paths.Binary, append([]string{"panel"}, args...)...)
+	cmd.Env = append(os.Environ(), s.Paths.PanelEnv()...)
+	cmd.Stdin = bytes.NewReader(stdin)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err == nil {
+		return json.RawMessage(out), nil
+	}
+	var fail struct {
+		Error      string `json:"error"`
+		HTTPStatus int    `json:"http_status"`
+	}
+	if json.Unmarshal(out, &fail) == nil && fail.Error != "" {
+		return nil, &PanelError{Msg: fail.Error, HTTPStatus: fail.HTTPStatus}
+	}
+	// 没按约定写出错对象（很老的内核、启动就失败）：把它说的最后一句带出来
+	return nil, &PanelError{Msg: lastMeaningfulLine(stderr.String()+"\n"+string(out), err.Error())}
+}

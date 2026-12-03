@@ -2789,3 +2789,194 @@ code,
         transform-origin: top left;
     }
 }
+
+/* ---------- 本地规则（连接页「选去向」、本地规则页、同步到主控；规格 miaomiaowuC/Design/local-rules.md） ---------- */
+
+/* 去向文字：直连绿、代理强调色、拒绝红；不生效的灰色删除线 */
+.dest {
+    flex: none;
+    max-width: 220px;
+    font-weight: 700;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.dest.is-direct,
+.route-btn.is-direct,
+.route__action.is-direct .route__title {
+    color: var(--good);
+}
+
+.dest.is-proxy,
+.route-btn.is-proxy,
+.route__action.is-proxy .route__title {
+    color: var(--rose);
+}
+
+.dest.is-reject,
+.route-btn.is-reject,
+.route__action.is-reject .route__title {
+    color: var(--slow);
+}
+
+.dest.is-off,
+.route-btn.is-off {
+    color: var(--t2);
+    text-decoration: line-through;
+}
+
+/* 窄屏：先保域名，去向放不下再截 */
+@media (max-width: 640px) {
+    .item .dest {
+        flex: 0 1 auto;
+        max-width: 38%;
+    }
+}
+
+/* 连接行里的「选去向」：有本地规则时显示现在的去向 */
+.route-btn {
+    display: inline-block;
+    max-width: 150px;
+    line-height: 26px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.route__value {
+    margin-bottom: 12px;
+    color: var(--t2);
+    font-size: 13px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.route__actions {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+    margin-top: 10px;
+}
+
+/* 三个等宽动作钮；当前规则正是这一条时 = 选中态（淡粉底 + 玫红描边，同节点格） */
+.route__action {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    min-width: 0;
+    min-height: 52px;
+    padding: 4px 6px;
+    border: 0;
+    border-radius: var(--r-cell);
+    background: var(--elev2);
+    font: inherit;
+    cursor: pointer;
+    transition: transform var(--press) var(--ease-snappy), background-color var(--toggle) ease-out, box-shadow var(--toggle) ease-out;
+}
+
+.route__action:active {
+    transform: scale(.97);
+}
+
+.route__action:disabled {
+    opacity: .55;
+    cursor: default;
+    transform: none;
+}
+
+.route__action.is-on {
+    background: var(--soft);
+    box-shadow: inset 0 0 0 2px var(--rose);
+}
+
+.route__title {
+    font-weight: 750;
+}
+
+.route__caret {
+    display: inline-block;
+    width: 6px;
+    height: 6px;
+    margin-left: 6px;
+    border-right: 2px solid currentColor;
+    border-bottom: 2px solid currentColor;
+    transform: translateY(-3px) rotate(45deg);
+}
+
+.route__sub {
+    max-width: 100%;
+    color: var(--t2);
+    font-size: 11.5px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+/* 代理组菜单：在弹窗里排在按钮下面（不浮起来，弹窗自己会滚） */
+.route__menu {
+    position: static;
+    max-width: none;
+    max-height: 260px;
+    margin-top: 8px;
+    box-shadow: none;
+}
+
+.route__current {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-height: 44px;
+    margin-top: 12px;
+}
+
+.route__rule {
+    flex: 1;
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+.route__rule .dest {
+    white-space: normal;
+}
+
+/* 本地规则页：行里的同步状态 */
+.sync-state {
+    font-weight: 650;
+}
+
+.sync-state.is-synced {
+    color: var(--good);
+}
+
+/* 同步到主控：「写到哪里」的一行、逐条结果 */
+.sync-dest {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    padding: 4px 0;
+}
+
+.sync-dest__mark {
+    flex: none;
+    width: 16px;
+    font-weight: 800;
+    text-align: center;
+}
+
+.sync-rules {
+    max-height: 240px;
+    overflow-y: auto;
+    border-radius: var(--r-cell);
+    background: var(--elev2);
+}
+
+.sync-rules__row {
+    padding: 8px 12px;
+}
+
+.sync-rules__row + .sync-rules__row {
+    border-top: 1px solid var(--stroke);
+}

@@ -112,6 +112,25 @@ View：`{settings, hostname, state: {router_id, control_url, magic_dns, sites: [
 panel_logged_in, daemon, backend("Running"/"NeedsLogin"…), self: Peer, peers: [Peer], control_url, advertised}`；
 Peer：`{name, dns_name, ip, os, online, relay, direct, active, routes}`（`relay` 只是对端的 home DERP；`active` = 最近有往来，没有往来时网页显示「空闲」）。没登录主控时入网会失败并提示先登录；`host_access` = 喵窝里的设备能不能访问 NAS 本身（缺省开）。
 
+## 本地规则
+
+「这个域名走直连 / 代理 / 指定代理组 / 拒绝」（规格 miaomiaowuC/Design/local-rules.md，五端同一份）。规则存 `settings.json` 的 `local_rules`
+（`[{match: "domain"|"suffix"|"ip", value, action: "direct"|"proxy"|"reject", group?}]`，顺序 = 匹配顺序、新加的在最前，上限 1000；
+`group` 只对 `proxy` 有、缺省 = 跟随主代理组）。生成运行配置时排在 po0 直连之后、混入设置的自定义规则之前；指定的组不在当前配置的
+`proxy-groups` 里的那条不生成规则行。只由下面这组接口改：`PUT /api/settings` 整份替换时保留原值。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/local-rules` | 视图 `{rules: [Rule], main_group, groups, max, sync: {available, reason?, name?, unsynced}}`。Rule = 存的四个字段 + `text`（`DOMAIN-SUFFIX,example.com`）、`target?`（实际的规则目标，不生效时没有）、`inactive?`（不生效的原因）、`synced`。`main_group` = 「跟随主代理组」现在走的组（兜底规则 MATCH 指向的代理组 → 第一个 select 组 → GLOBAL → 第一个组），`groups` = 可以指定的代理组（订阅里的顺序，不含 `hidden: true` 的与 GLOBAL），都按「订阅 + 设置」合成之后的配置算。`sync.available` 为假时 `reason` 说原因（当前没有在用的订阅）；没登录主控等其它原因在预览时由内核说 |
+| PUT | `/api/local-rules` | 新增 / 改一条：`{input, match, action, group?, replacing?: {match, value}, to_front?}`。`input` 是用户输入（域名、网址或 IP），控制服务规范化（去协议头 / 用户名 / 路径 / 端口、小写、去尾点；通配符、网段、带 zone 的 v6 回 400）；输入是 IP 时按 IP 匹配。同一个（match, value）已有就原地改去向（`to_front` = 也挪到最前，连接页用），否则放最前；`replacing` = 编辑前那条。生成的规则行变了且内核开着就重新套用。回视图，套用失败时另带 `error`（已保存） |
+| DELETE | `/api/local-rules?match=…&value=…` | 删一条。回视图，另带 `was_synced`（删掉的这条同步过：界面问「也从主控删掉吗」） |
+| POST | `/api/local-rules/preview` | `{on_missing: "skip"\|"main"}`：向主控预览（`meowx-core panel local-rules preview`，请求体走标准输入，`--sub-key` / `--sub-url` 取在用订阅的 `sub_key`、`url`、`realtime_url`）。回 `{reply, can_write, can_sync, digest}`：`reply` 是主控的应答原样（规格 §3），`can_write` = `subscription.ok \|\| (template_only && template.write)`，`can_sync` = 能写且有改动。不能同步（没登录、不是登录的这台主控的订阅、主控太旧…）回 502 + `error`（内核 / 主控的原文）；随包的内核没有这个子命令时 `error` =「内核版本太旧，更新后才能同步」 |
+| POST | `/api/local-rules/sync` | `{on_missing, digest}`：确认后写入（`digest` 是预览给的，本机规则或在用的订阅在预览之后变了就回 502 让用户重新预览）。回包同 preview（没有 `digest`）；成功后按应答的 `synced` 记同步状态 |
+| POST | `/api/local-rules/remote-remove` | `{match, value}`：本机删掉了一条已同步的规则、用户选了也从主控删——发一次只带 `remove` 的同步。回 `{ok}` |
+
+同步状态存 `/data/local-rules-sync.json`：`{scope: "<主控主机>|<订阅键>", entries: {"<match>:<value>": "<action>|<group>"}}`。「已同步」= 还是那份订阅、
+且这条规则现在的去向与记下的一样；改了去向 / 组、换了订阅就变回未同步。
+
 ## 内核 API（节点、连接、规则、日志）
 
 `/api/core/*` 原样转给内核的外部控制（mihomo REST API，WebSocket 也转），例如：

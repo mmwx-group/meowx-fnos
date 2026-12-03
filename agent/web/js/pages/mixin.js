@@ -147,7 +147,7 @@ export function Mixin({ active }) {
             <${Field} label="忽略嗅探的域名" desc="一行一个" wide top><${ListInput} ...${b('sniffer.skip_domain')} rows=${2} /><//>
         <//>
 
-        <${Card} title="自定义规则" desc="一行一条，排在订阅的规则前面（阻止 QUIC 与 po0 直连之后）。写法同 mihomo：类型,匹配,策略。" i=${5}>
+        <${Card} title="自定义规则" desc="一行一条，排在订阅的规则前面（阻止 QUIC、po0 直连与「本地规则」之后）。写法同 mihomo：类型,匹配,策略。" i=${5}>
             <${ListInput} ...${b('rules')} rows=${4} placeholder=${'DOMAIN-SUFFIX,example.com,DIRECT\nIP-CIDR,192.168.50.0/24,DIRECT,no-resolve'} />
         <//>
 

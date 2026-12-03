@@ -1,5 +1,5 @@
 // 公共元件：卡片、表单行、开关、分段、按钮（自带转圈）、列表输入、弹窗、提示
-import { html, render, useState, useEffect, useRef } from './lib.js';
+import { html, render, useState, useEffect, useLayoutEffect, useRef } from './lib.js';
 import { useStore, dismissToast, toast, setDirty, update } from './store.js';
 import { get, put } from './api.js';
 import { clone, same, getIn, setIn, merge3, formatBytes, relativeTime } from './util.js';
@@ -121,7 +121,10 @@ function Portal({ children }) {
         document.body.appendChild(host.current);
     }
     const focused = useRef(false);
-    useEffect(() => {
+    // 用 layout effect：普通 effect 没来得及跑（画面还没刷新）时如果又重画一次，Preact 会在这个组件渲染之前补跑它，
+    // 里面的 render() 把 hooks 的「当前组件」换掉，接着 useRef 取到别人的状态、又新建一个 host——同一个弹窗叠出两份
+    // （连接页每 2 秒重画，弹窗刚打开时正好赶上就会这样）
+    useLayoutEffect(() => {
         render(children, host.current);
         // 动态插入的元素 autofocus 不一定生效：第一次画出来时手动聚焦
         if (!focused.current) {

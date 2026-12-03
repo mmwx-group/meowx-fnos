@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+
+	"github.com/mmwx-group/meowx-fnos/agent/internal/localrules"
 )
 
 // Settings 是 NAS 版的全部设置，字段与缺省值照 OpenWrt 版的 /etc/config/meowx（meowx.conf）精简而来。
@@ -16,6 +18,10 @@ type Settings struct {
 	AutoUpdateHours int    `json:"auto_update_hours"` // 订阅自动更新间隔，0 = 不自动
 	TestProfile     bool   `json:"test_profile"`      // 启用新配置前先让内核试读一遍（坏配置不换上去）
 	TestURL         string `json:"test_url"`          // 节点页手动测延迟的地址；空 = 跟随订阅（见 NormalizeTestURL）
+
+	// 本地规则（规格 miaomiaowuC/Design/local-rules.md）：连接页「选去向」与「本地规则」页写的，顺序 = 匹配顺序、新加的在最前。
+	// 只由 /api/local-rules 那组接口改（PUT /api/settings 整份替换时保留原值）；老的 settings.json 没有这个键 = 空
+	LocalRules []localrules.Rule `json:"local_rules,omitempty"`
 
 	Mixin Mixin `json:"mixin"`
 	Proxy Proxy `json:"proxy"`

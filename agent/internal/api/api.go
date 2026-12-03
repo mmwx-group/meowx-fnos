@@ -83,6 +83,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/panel/akile", s.panelAkile)
 	mux.HandleFunc("GET /api/node-extras", s.nodeExtras)
 
+	mux.HandleFunc("GET /api/local-rules", s.localRules)
+	mux.HandleFunc("PUT /api/local-rules", s.localRuleSave)
+	mux.HandleFunc("DELETE /api/local-rules", s.localRuleDelete)
+	mux.HandleFunc("POST /api/local-rules/preview", s.localRulesPreview)
+	mux.HandleFunc("POST /api/local-rules/sync", s.localRulesSync)
+	mux.HandleFunc("POST /api/local-rules/remote-remove", s.localRuleRemoteRemove)
+
 	mux.HandleFunc("GET /api/mesh", s.meshView)
 	mux.HandleFunc("PUT /api/mesh", s.meshSave)
 	mux.HandleFunc("POST /api/mesh/leave", s.meshLeave)
@@ -182,6 +189,8 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	next.TestURL = testURL
 	prev := s.App.Settings.Get()
 	saved, err := s.App.Settings.Update(func(cur *store.Settings) error {
+		// 本地规则由 /api/local-rules 那组接口单独改：整份替换时保留原值（别的页签拿着旧的整份存回来也盖不掉）
+		next.LocalRules = cur.LocalRules
 		*cur = next
 		return nil
 	})
