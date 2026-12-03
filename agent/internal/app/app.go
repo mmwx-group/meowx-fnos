@@ -39,6 +39,8 @@ type App struct {
 	Speed    *store.SpeedHistory // 网页「网络测速」的记录
 	Board    *store.SpeedBoard   // 网页「网络测速」上传到测速榜的本机设置（同意与否、install_id）
 
+	RuleSync *store.LocalRulesSync // 本地规则同步到主控的状态（localrules.go）
+
 	applyMu   sync.Mutex
 	lastError string
 
@@ -84,6 +86,7 @@ func New(version, dataDir, coreBinary, tsBinDir, uiPath string) (*App, error) {
 			Log:    log,
 		},
 	}
+	a.RuleSync = store.OpenLocalRulesSync(filepath.Join(dataDir, "local-rules-sync.json"))
 	_ = os.MkdirAll(a.Core.Paths.HomeDir, 0o755)
 	seedGeo(a.Core.Paths.HomeDir, log)
 	// AkileCDN 白名单上一次的结果只留到控制服务重启（同 OpenWrt 版的内存盘）：重启后第一轮一定写

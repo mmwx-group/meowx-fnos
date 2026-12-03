@@ -1,9 +1,12 @@
-// 连接：内核当前的连接（2 秒刷新），可关闭单条 / 全部
+// 连接：内核当前的连接（2 秒刷新），可关闭单条 / 全部；每行「选去向」= 给这个域名（没有域名的按 IP）建一条本地规则
 import { html, useState, useEffect, useRef } from '../lib.js';
 import { get, del, seg } from '../api.js';
 import { useStore, toast } from '../store.js';
-import { Card, Button } from '../ui.js';
+import { Card, Button, Segmented, Dialog } from '../ui.js';
 import { formatBytes, formatSpeed, formatDuration, stripPeriod } from '../util.js';
+import {
+    matchTitle, actionTitle, destText, destClass, proxyGroupText, connTarget, findRule, loadLocalRules, saveLocalRule, deleteLocalRule,
+} from '../localrules.js';
 
 function target(m) {
     const host = m.host || m.sniffHost || m.destinationIP || '';
@@ -11,9 +14,90 @@ function target(m) {
     return host.includes(':') && !m.host ? `[${host}]${port}` : host + port;
 }
 
+// 「这个域名走：直连 / 代理 ▾ / 拒绝」（同客户端连接详情里的那一组，规格 miaomiaowuC/Design/local-rules.md §2）。
+// 「代理」点开是代理组菜单：跟随主代理组，或指定一个组，选一项立刻保存。写进本地规则（与「本地规则」页是同一份），
+// 内核在跑时热重载（不重启）：已建立的连接不受影响，之后的新连接起生效
+function RouteDialog({ target, view, onClose }) {
+    const [suffix, setSuffix] = useState(true);
+    const [menu, setMenu] = useState(false);
+    const [busy, setBusy] = useState(false);
+    const [error, setError] = useState('');
+    const [mode, setMode] = useState('');
+    useEffect(() => {
+        get('/core/configs').then((c) => setMode(String(c?.mode || '').toLowerCase()), () => { });
+    }, []);
+
+    const mainGroup = view?.main_group || '';
+    const groups = view?.groups ?? [];
+    const current = findRule(view?.rules, target);
+    const match = target.isIP ? 'ip' : suffix ? 'suffix' : 'domain';
+    // 当前规则正是这一条（同一个匹配方式与值）时，对应的动作画成选中
+    const exact = current && current.match == match && current.value == target.value ? current : null;
+    const run = async (fn) => {
+        setMenu(false);
+        setBusy(true);
+        setError('');
+        try {
+            const res = await fn();
+            if (res?.error) {
+                setError(`已保存，但应用失败：${stripPeriod(res.error)}。运行中的配置保持不变。`);
+            }
+        } catch (err) {
+            setError(err.message);
+        } finally {
+            setBusy(false);
+        }
+    };
+    const save = (action, group) => run(() => saveLocalRule({ input: target.value, match, action, group: group || '', to_front: true }));
+    const chosen = exact?.action == 'proxy' ? exact.group || '' : null;   // null = 现在不是「代理」
+
+    const otherMode = mode && mode != 'rule' ? ({ global: '全局', direct: '直连' }[mode] || mode) : '';
+    const note = error
+        || (otherMode && `当前是${otherMode}模式，本地规则不生效（只在规则模式下生效）。`)
+        || '只在规则模式下生效，优先于订阅规则；之后的新连接起生效。';
+
+    return html`<${Dialog} title=${target.isIP ? '这个 IP 走' : '这个域名走'} onClose=${onClose}
+        actions=${html`<${Button} kind="primary" onClick=${onClose}>完成<//>`}>
+        <div class="route__value mono" title=${target.value}>${target.value}</div>
+        ${!target.isIP && html`<${Segmented} full value=${suffix} onChange=${setSuffix} disabled=${busy}
+            options=${[[true, matchTitle.suffix], [false, matchTitle.domain]]} />`}
+        <div class="route__actions">
+            ${['direct', 'proxy', 'reject'].map((action) => {
+                const on = exact?.action == action;
+                const pickGroup = action == 'proxy' && groups.length > 0;
+                return html`<button type="button" class=${`route__action is-${action}` + (on ? ' is-on' : '')} disabled=${busy} aria-pressed=${on}
+                    aria-haspopup=${pickGroup ? 'menu' : undefined} aria-expanded=${pickGroup ? menu : undefined}
+                    onClick=${() => (pickGroup ? setMenu(!menu) : save(action))}>
+                    <span class="route__title">${actionTitle[action]}${pickGroup && html`<i class="route__caret" aria-hidden="true"></i>`}</span>
+                    ${action == 'proxy' && html`<span class="route__sub">${proxyGroupText(on ? exact.group : '', mainGroup)}</span>`}
+                </button>`;
+            })}
+        </div>
+        ${menu && html`<div class="menu route__menu" role="menu">
+            <button type="button" role="menuitemradio" aria-checked=${chosen === ''} class=${'menu__item' + (chosen === '' ? ' is-current' : '')}
+                onClick=${() => save('proxy', '')}>跟随主代理组（${mainGroup || '—'}）</button>
+            <div class="menu__group">指定代理组</div>
+            ${groups.map((g) => html`<button type="button" role="menuitemradio" aria-checked=${chosen === g}
+                class=${'menu__item' + (chosen === g ? ' is-current' : '')} onClick=${() => save('proxy', g)}>${g}</button>`)}
+        </div>`}
+        <div class="route__current">
+            ${current
+                ? html`<div class="route__rule">
+                        <div class="item__meta">当前规则</div>
+                        <div><span class="mono">${current.text}</span> → <b class=${'dest ' + destClass(current)}>${destText(current, mainGroup)}</b></div>
+                        ${current.inactive && html`<div class="item__meta error-text">${current.inactive}</div>`}
+                    </div>
+                    <${Button} small kind="danger" disabled=${busy} onClick=${() => run(() => deleteLocalRule(current))}>删除<//>`
+                : html`<div class="item__meta">还没有本地规则，按订阅规则分流</div>`}
+        </div>
+        <p class=${error || otherMode ? 'error-text' : 'hint'}>${busy ? '正在保存…' : note}</p>
+    <//>`;
+}
+
 export function Connections({ active, go }) {
-    const { status } = useStore();
+    const { status, localRules } = useStore();
     const running = !!status?.core?.running;
+    const [routing, setRouting] = useState(null);   // 正在「选去向」的目标：{ value, isIP }
     const [data, setData] = useState(null);
     const [error, setError] = useState('');
     const [query, setQuery] = useState('');
@@ -42,6 +126,12 @@ export function Connections({ active, go }) {
             setError(err.message);
         }
     };
+    // 本地规则（每行显示这条连接现在命中的去向）：进页时取一次，改了之后回包里就是新的
+    useEffect(() => {
+        if (active) {
+            loadLocalRules().catch(() => { });
+        }
+    }, [active]);
     useEffect(() => {
         if (!active || !running) {
             return;
@@ -101,6 +191,8 @@ export function Connections({ active, go }) {
                     const rule = c.rule ? (c.rulePayload ? `${c.rule}(${c.rulePayload})` : c.rule) : '';
                     const sp = speed[c.id];
                     const meta = [chain, rule, m.sourceIP && `来自 ${m.sourceIP}`, m.process, formatDuration((now - Date.parse(c.start)) / 1000)].filter(Boolean);
+                    const dest = connTarget(m);
+                    const local = dest && findRule(localRules?.rules, dest);
                     return html`<div class="conn" key=${c.id}>
                         <div class="conn__main">
                             <div class="conn__host"><span title=${target(m)}>${target(m) || '（未知）'}</span>
@@ -113,8 +205,12 @@ export function Connections({ active, go }) {
                             <div>↓ <b>${formatBytes(c.download)}</b>${sp && sp[0] > 0 ? ` · ${formatSpeed(sp[0])}` : ''}</div>
                             <div>↑ <b>${formatBytes(c.upload)}</b>${sp && sp[1] > 0 ? ` · ${formatSpeed(sp[1])}` : ''}</div>
                         </div>
+                        <button type="button" class=${'btn small on-card route-btn' + (local ? ' ' + destClass(local) : '')} disabled=${!dest}
+                            title=${local ? `本地规则：${local.text} → ${destText(local, localRules?.main_group)}` : '让这个域名走直连、代理（可指定代理组）或拒绝'}
+                            onClick=${() => setRouting(dest)}>${local ? destText(local, localRules?.main_group) : '选去向'}</button>
                         <button type="button" class="close-x" title="关闭这条连接" onClick=${() => close(c.id).catch((err) => toast(err.message, 'warn'))}>×</button>
                     </div>`;
                 })}</div>`}
+        ${routing && html`<${RouteDialog} target=${routing} view=${localRules} onClose=${() => setRouting(null)} />`}
     </div>`;
 }

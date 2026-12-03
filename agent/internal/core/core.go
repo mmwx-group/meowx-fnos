@@ -302,3 +302,77 @@ func (s *Supervisor) Panel(ctx context.Context, args ...string) (json.RawMessage
 	}
 	return json.RawMessage(out), nil
 }
+
+// PanelError：panel 子命令以非 0 退出时内核写的出错对象（{"success":false,"error":…,"http_status"?}）
+type PanelError struct {
+	Msg        string
+	HTTPStatus int // 主控回的状态码（内核给了才有）
+}
+
+func (e *PanelError) Error() string { return e.Msg }
+
+// PanelInput 调 `meowx-core panel …`，stdin 作为它的标准输入（请求体走标准输入的子命令，如 local-rules preview|sync）。
+// 与 Panel 不同：退出码 0 时输出原样交回，哪怕里面的 success 是 false——原因在应答的其它字段里（subscription.reason…），
+// 由调用方看；退出码非 0 时回 *PanelError。
+func (s *Supervisor) PanelInput(ctx context.Context, stdin []byte, args ...string) (json.RawMessage, error) {
+	if err := os.MkdirAll(s.Paths.Panel, 0o700); err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, s.Paths.Binary, append([]string{"panel"}, args...)...)
+	cmd.Env = append(os.Environ(), s.Paths.PanelEnv()...)
+	cmd.Stdin = bytes.NewReader(stdin)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err == nil {
+		return json.RawMessage(out), nil
+	}
+	var fail struct {
+		Error      string `json:"error"`
+		HTTPStatus int    `json:"http_status"`
+	}
+	if json.Unmarshal(out, &fail) == nil && fail.Error != "" {
+		return nil, &PanelError{Msg: fail.Error, HTTPStatus: fail.HTTPStatus}
+	}
+	// 没按约定写出错对象（很老的内核、启动就失败）：把它说的最后一句带出来
+	return nil, &PanelError{Msg: lastMeaningfulLine(stderr.String()+"\n"+string(out), err.Error())}
+}
+
+// Reload 让正在跑的内核不重启进程地换上一份新配置：外部控制的 `PUT /configs`，配置原文放在 payload 里（不带 force）。
+// 内核先整份解析，解析不过回 400 + 原因、运行中的配置原样不动；解析过了才换上规则 / 节点 / 代理组 / DNS 解析器。
+// 不带 force 时代理端口的监听不重建，TUN 设置没变也不重建，已经建立的连接不会因此断开
+// （例外是内核自己的行为：订阅里用了 proxy-providers 时，经代理集里节点的连接会被关掉重连）。
+// 返回的错误是内核说的原文。
+func (s *Supervisor) Reload(ctx context.Context, config []byte) error {
+	body, err := json.Marshal(map[string]string{"payload": string(config)})
+	if err != nil {
+		return err
+	}
+	// 换配置时内核要重新载入规则集 / 代理集，大的订阅要几秒
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, "http://"+s.API+"/configs", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+s.Secret)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("内核的控制接口不通：%w", err)
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if resp.StatusCode/100 == 2 {
+		return nil
+	}
+	var fail struct {
+		Message string `json:"message"`
+	}
+	if json.Unmarshal(data, &fail) == nil && fail.Message != "" {
+		return errors.New(fail.Message)
+	}
+	return fmt.Errorf("内核拒绝了新配置（HTTP %d）", resp.StatusCode)
+}
