@@ -141,3 +141,11 @@ Peer：`{name, dns_name, ip, os, online, relay, direct, active, routes}`（`rela
 `GET /api/core/meowx/entries`：主控指定的入口（入口覆盖表，规格 miaomiaowuC/Design/entry-realtime.md §2.2 / §7）`{entries: [{server, ips, ports?, names?, rev, chainId, source, updatedAt(ms), confirmedAt(ms), active, nodes?}]}`。
 `names` = 入口 IP → 入口服务器名称，只有用管理员账号登录主控时才有；`nodes` = 当前配置里用到这条覆盖的节点名（老内核没有这个字段）。
 节点页只认 `active` 且带 `nodes` 的条目，给这些节点画「主控指定入口」小标（`web/js/entries.js`）。
+管理员自选转发链入口（规格 miaomiaowuC/Design/entry-pick.md）：用管理员账号登录主控时记录另带 `candidates`（这条链入口组的全部成员
+`[{ip, name?, healthy, exitMs?}]`）、`group`、`strategy`、`pinned`（本机固定 `{ip, pinnedAt}`，没固定不出），节点页的小标点开是选入口的气泡，经同样的转发调内核：
+`PUT /api/core/meowx/entries/pin` `{chainId, ip, source?}` 把这台 NAS 固定到一个健康的候选（不合规时内核回 400 `{message}`）、
+`DELETE /api/core/meowx/entries/pin?chainId=<n>[&source=…]` 恢复跟随主控、`POST /api/core/meowx/entries/probe` `{chainId, source?}`
+本机直连各健康候选的 TCP 建连耗时 `[{ip, ms?}]`（没有 `ms` = 超时）。
+固定的入口被主控判定异常 / 移出入口组 / 链被删掉时内核清掉固定、写一行 warning 日志；控制服务从内核输出里认出这一行，
+`GET /api/status` 带上最近一条 `entry_pin: {seq, chainId, ip, name?, cause: unhealthy|removed|deleted, following: [...], at(ms)}`（控制服务这次启动以来，没有就不出这个键），
+网页按 `seq` 只提醒打开之后才发生的（内核日志级别设成 error / silent 时认不到，不提醒）。

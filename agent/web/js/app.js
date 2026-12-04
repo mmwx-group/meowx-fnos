@@ -15,6 +15,7 @@ import { LocalRules } from './pages/localrules.js';
 import { Logs } from './pages/logs.js';
 import { Extras } from './pages/extras.js';
 import { SettingsPage } from './pages/settings.js';
+import { EntryPinAlert } from './pages/entrypick.js';
 
 const pages = [
     { id: 'overview', title: '概览', Page: Overview },
@@ -223,6 +224,7 @@ function App() {
             <${p.Page} active=${p.id == current} go=${pick} />
         </main>`)}
     </div>
+    <${EntryPinAlert} go=${pick} />
     <${Toasts} />`;
 }
 

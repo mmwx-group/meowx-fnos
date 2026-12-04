@@ -1514,6 +1514,16 @@ code,
     background: transparent;
 }
 
+/* 这台 NAS 固定了这条转发链的入口（管理员自选）：小标换成图钉、垫一块淡粉 */
+.entry-mark.is-pinned {
+    background: var(--soft);
+}
+
+.entry-mark.is-inline.is-pinned {
+    padding: 1px 3px;
+    border-radius: 6px;
+}
+
 /* 喵窝白名单直连的节点：节点名后面的小标 */
 .mesh-badge {
     flex: none;
@@ -1795,6 +1805,222 @@ code,
     border-top: 1px solid var(--stroke);
     color: var(--t2);
     font-size: 11.5px;
+}
+
+/* 选转发链入口的气泡（管理员）：头行 + 一行小字 + 单选列表 + 说明 + 按钮 */
+.xpop.is-entry {
+    width: 360px;
+    padding: 14px;
+}
+
+.epick__icon {
+    flex: none;
+    display: inline-flex;
+    color: var(--rose);
+}
+
+.epick__admin {
+    flex: none;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--elev2);
+    color: var(--strong);
+    font-size: 11px;
+    font-weight: 650;
+}
+
+.epick__sub {
+    margin-top: 3px;
+    color: var(--t2);
+    font-size: 12px;
+}
+
+.epick__list {
+    display: flex;
+    flex-direction: column;
+    margin-top: 10px;
+    border-radius: var(--r-cell);
+    background: var(--elev2);
+    overflow: hidden;
+}
+
+.epick__row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-height: 52px;
+    padding: 9px 12px;
+    border: 0;
+    border-top: 1px solid var(--stroke);
+    background: transparent;
+    color: var(--t1);
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+    transition: background-color var(--toggle) ease-out;
+}
+
+.epick__row:first-child {
+    border-top: 0;
+}
+
+.epick__row:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--soft) 55%, transparent);
+}
+
+.epick__row.is-on {
+    background: var(--soft);
+}
+
+.epick__row:disabled {
+    cursor: default;
+}
+
+.epick__row.is-down {
+    opacity: .55;
+}
+
+.epick__radio {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 18px;
+    height: 18px;
+    border: 2px solid color-mix(in srgb, var(--t2) 60%, transparent);
+    border-radius: 50%;
+}
+
+.epick__radio::after {
+    content: "";
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: transparent;
+    transition: background-color var(--toggle) ease-out;
+}
+
+.epick__row.is-on .epick__radio {
+    border-color: var(--rose);
+}
+
+.epick__row.is-on .epick__radio::after {
+    background: var(--rose);
+}
+
+.epick__main {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+
+.epick__line {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+}
+
+.epick__name {
+    min-width: 0;
+    font-size: 13.5px;
+    font-weight: 650;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.epick__inuse {
+    flex: none;
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: var(--soft);
+    color: var(--rose);
+    font-size: 10.5px;
+    font-weight: 650;
+}
+
+.epick__row.is-on .epick__inuse {
+    background: var(--elev);
+}
+
+.epick__desc {
+    color: var(--t2);
+    font-size: 11.5px;
+    line-height: 1.4;
+}
+
+.epick__ip {
+    color: var(--t2);
+    font-family: var(--mono);
+    font-size: 11px;
+    overflow-wrap: anywhere;
+}
+
+.epick__lat {
+    flex: none;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 2px;
+    max-width: 46%;
+    text-align: right;
+}
+
+.epick__total {
+    font-size: 13px;
+    font-weight: 750;
+    font-variant-numeric: tabular-nums;
+}
+
+.epick__split {
+    color: var(--t2);
+    font-size: 10.5px;
+    font-variant-numeric: tabular-nums;
+}
+
+.epick__lat.is-good .epick__total {
+    color: var(--good);
+}
+
+.epick__lat.is-mid .epick__total {
+    color: var(--mid);
+}
+
+.epick__lat.is-bad .epick__total,
+.epick__lat.is-unhealthy .epick__total {
+    color: var(--slow);
+}
+
+.epick__lat.is-pending .epick__total {
+    color: var(--t2);
+}
+
+.epick__note {
+    display: flex;
+    align-items: flex-start;
+    gap: 7px;
+    margin-top: 10px;
+    color: var(--t2);
+    font-size: 12px;
+    line-height: 1.5;
+}
+
+.epick__note svg {
+    flex: none;
+    margin-top: 2px;
+}
+
+.epick__actions {
+    display: flex;
+    gap: 8px;
+    margin-top: 10px;
+}
+
+.epick__actions .btn {
+    flex: 1;
 }
 
 .node__entry {

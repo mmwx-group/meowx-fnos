@@ -167,6 +167,10 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 		out["core"] = s.App.Core.Status()
 		out["error"] = s.App.LastError()
 		out["mixed_port"] = st.Mixin.MixedPort
+		// 本机固定的入口最近一次被自动回退（管理员自选转发链入口），网页弹提示用；没有就不出这个键
+		if n := s.App.EntryPinNotice(); n != nil {
+			out["entry_pin"] = n
+		}
 	}
 	writeJSON(w, out)
 }

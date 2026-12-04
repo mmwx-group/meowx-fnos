@@ -49,6 +49,7 @@ type App struct {
 
 	UIPort string        // 网页 / 接口端口（内核的订阅变更回调打到这里），空 = 7899
 	rt     realtimeState // 主控实时通道（realtime.go）
+	pins   entryPinState // 本机固定的入口被自动回退（entrypin.go）
 
 	// 绕过节点服务器地址：上一轮经内核解析出来的节点地址（含配置里直接写的 IP），下发透明代理时一并排除
 	psMu      sync.Mutex
@@ -86,6 +87,7 @@ func New(version, dataDir, coreBinary, tsBinDir, uiPath string) (*App, error) {
 			Log:    log,
 		},
 	}
+	a.Core.OnLine = a.observeCoreLine
 	a.RuleSync = store.OpenLocalRulesSync(filepath.Join(dataDir, "local-rules-sync.json"))
 	_ = os.MkdirAll(a.Core.Paths.HomeDir, 0o755)
 	seedGeo(a.Core.Paths.HomeDir, log)

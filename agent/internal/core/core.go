@@ -59,6 +59,8 @@ type Supervisor struct {
 	API    string // 外部控制地址（127.0.0.1:端口）
 	Secret string
 	Log    *Ring
+	// OnLine 内核输出的每一行（进日志环之后）交给它看一眼；在读输出的协程里调，别阻塞。nil = 不看
+	OnLine func(line string)
 
 	mu        sync.Mutex
 	cmd       *exec.Cmd
@@ -166,6 +168,9 @@ func (s *Supervisor) pump(r io.Reader) {
 	sc.Buffer(make([]byte, 64*1024), 1024*1024)
 	for sc.Scan() {
 		s.Log.Add("core", sc.Text())
+		if s.OnLine != nil {
+			s.OnLine(sc.Text())
+		}
 	}
 }
 
