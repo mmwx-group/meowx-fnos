@@ -119,6 +119,11 @@ func (a *App) realtimeHookToken() string {
 	return a.rt.token
 }
 
+// RealtimeHookPath：交给内核的回调地址的路径（订阅变更与入口固定解除共用，按正文的 kind 分）
+func (a *App) RealtimeHookPath() string {
+	return "/api/internal/subscription-changed/" + a.realtimeHookToken()
+}
+
 // RealtimeHookTokenOK：回调地址里的凭证对不对（常量时间比较）
 func (a *App) RealtimeHookTokenOK(token string) bool {
 	want := a.realtimeHookToken()
@@ -174,7 +179,7 @@ func (a *App) applyRealtime(ctx context.Context) {
 	}
 	body := map[string]any{
 		"channels": channels,
-		"hook":     map[string]any{"url": fmt.Sprintf("http://127.0.0.1:%s/api/internal/subscription-changed/%s", port, a.realtimeHookToken())},
+		"hook":     map[string]any{"url": fmt.Sprintf("http://127.0.0.1:%s%s", port, a.RealtimeHookPath())},
 		"subs":     subs,
 	}
 	code, err := a.Core.Call(ctx, http.MethodPut, "/meowx/realtime", body)

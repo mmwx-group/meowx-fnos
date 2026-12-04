@@ -311,8 +311,8 @@ function groupsOf(data, mode) {
 }
 
 // 「换一个入口」（自动回退的提醒）要打开的节点：这条链上能选入口的节点，优先是某个组当前在用的
-function chainNode(groups, entries, chainId) {
-    const on = (name) => canPick(entries.get(name)) && entries.get(name).chainId == chainId;
+function chainNode(groups, entries, chainId, source) {
+    const on = (name) => canPick(entries.get(name)) && entries.get(name).chainId == chainId && (!source || entries.get(name).source == source);
     for (const g of groups) {
         if (g.now && on(g.now)) {
             return { group: g.name, name: g.now };
@@ -392,7 +392,8 @@ export function Nodes({ active, go }) {
             return;
         }
         update({ entryFocus: null });
-        const target = chainNode(groupsOf(data, mode), entries, entryFocus.chainId);
+        const target = chainNode(groupsOf(data, mode), entries, entryFocus.chainId, entryFocus.source)
+            || chainNode(groupsOf(data, mode), entries, entryFocus.chainId, '');
         if (!target) {
             toast('当前配置里没有用这条转发链的节点', 'warn');
             return;

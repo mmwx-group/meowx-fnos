@@ -25,7 +25,7 @@
 | PUT | `/api/speedtest/board` | `{upload: bool}` 记下同意 / 不同意 |
 | POST | `/api/speedtest/board/reset` | 换一个 install_id |
 | POST | `/api/speedtest/grant` | `{payload_hash}`：登录了主控账户时经 `meowx-core panel speedtest-grant` 要上传凭证，回 `{grant}`（拿不到为空串，网页就匿名传） |
-| POST | `/api/internal/subscription-changed/{token}` | 内核的订阅变更回调（`{key, rev, base}`）：只认本机回环来源 + 控制服务每次启动随机生成、交给内核的凭证，不走网页密码；后台重拉相符的订阅（推送触发，带 `mmwx-refresh: push`），在用的那份重新套用。主控实时通道（入口即时切换 + 订阅自动更新，规格 miaomiaowuC/Design/entry-realtime.md）由控制服务在内核起来、登录 / 退出、订阅增删改后经 `PUT /meowx/realtime` 交给内核 |
+| POST | `/api/internal/subscription-changed/{token}` | 内核的 hook，按正文的 `kind` 分：`entry_pin_released` = 管理员固定的入口被自动回退（记下来给网页提示，见下面「内核 REST」一节，**不**重拉订阅）；`subscription_changed` 或没有 `kind`（老内核）= 订阅变更回调（`{key, rev, base}`）；认不出的 `kind` 忽略。订阅变更：只认本机回环来源 + 控制服务每次启动随机生成、交给内核的凭证，不走网页密码；后台重拉相符的订阅（推送触发，带 `mmwx-refresh: push`），在用的那份重新套用。主控实时通道（入口即时切换 + 订阅自动更新，规格 miaomiaowuC/Design/entry-realtime.md）由控制服务在内核起来、登录 / 退出、订阅增删改后经 `PUT /meowx/realtime` 交给内核 |
 | GET | `/api/update[?refresh=1]` | 检查新版本（`dl.miaomiaowux.com/meowx/latest.json` 的 `platforms.fnos`，Docker 版读 `platforms.docker`，缓存一小时）：`{current, latest, has_update, released_at, notes_url, download_url, size, image, can_install, reason, updating, last_error, error, checked_at}`；`can_install` 为假时 `reason` 说原因、界面给 `download_url` 让用户手动安装。Docker 版 `can_install` 一律为假，`image` 是清单里的镜像名、`download_url` 是离线镜像 |
 | POST | `/api/update` | 一键更新（只有飞牛版）：下载新版安装包、校验 sha256、交给飞牛应用中心升级（`/rpc/v1` 的暂存 + update 任务），回 `{ok, version}`；之后应用中心停掉 MeowX、换上新版再启动，界面看 `/api/status` 的 `version` 变了就刷新 |
 
@@ -145,7 +145,9 @@ Peer：`{name, dns_name, ip, os, online, relay, direct, active, routes}`（`rela
 `[{ip, name?, healthy, exitMs?}]`）、`group`、`strategy`、`pinned`（本机固定 `{ip, pinnedAt}`，没固定不出），节点页的小标点开是选入口的气泡，经同样的转发调内核：
 `PUT /api/core/meowx/entries/pin` `{chainId, ip, source?}` 把这台 NAS 固定到一个健康的候选（不合规时内核回 400 `{message}`）、
 `DELETE /api/core/meowx/entries/pin?chainId=<n>[&source=…]` 恢复跟随主控、`POST /api/core/meowx/entries/probe` `{chainId, source?}`
-本机直连各健康候选的 TCP 建连耗时 `[{ip, ms?}]`（没有 `ms` = 超时）。
-固定的入口被主控判定异常 / 移出入口组 / 链被删掉时内核清掉固定、写一行 warning 日志；控制服务从内核输出里认出这一行，
-`GET /api/status` 带上最近一条 `entry_pin: {seq, chainId, ip, name?, cause: unhealthy|removed|deleted, following: [...], at(ms)}`（控制服务这次启动以来，没有就不出这个键），
-网页按 `seq` 只提醒打开之后才发生的（内核日志级别设成 error / silent 时认不到，不提醒）。
+本机直连各健康候选的 TCP 建连耗时 `[{ip, ms?, exitMs?}]`（没有 `ms` = 超时）。
+探测时内核同时向主控现拉一次 entry-state（限 4 秒），回包每项另带 `exitMs`（到出口延迟，拉不到用它记着的），网页的「到出口」用它。
+固定的入口被主控判定异常 / 移出入口组 / 链被删掉时，内核清掉固定，并经同一个 hook 地址（下面 `/api/internal/subscription-changed/{token}`）POST
+`{kind: "entry_pin_released", panel, chainId, ip, name?, group?, reason: unhealthy|removed|deleted, following: [...], ips: [...], at(ms)}`；
+控制服务写一行日志，`GET /api/status` 带上最近一条 `entry_pin`（同上的字段 + 递增的 `seq`；控制服务这次启动以来，没有就不出这个键），
+网页按 `seq` 只提醒打开之后才发生的。

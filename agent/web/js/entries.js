@@ -156,12 +156,13 @@ export function latencyView({ healthy, local, exitMs }) {
 
 const tierOf = (ms) => (ms < 80 ? 'good' : ms <= 200 ? 'mid' : 'bad');
 
-// 内核 POST /meowx/entries/probe 的回包 [{ip, ms?}] →「IP → 毫秒 | null（超时）」
+// 内核 POST /meowx/entries/probe 的回包 [{ip, ms?, exitMs?}] →「IP → {local: 毫秒 | null（超时）, exitMs?}」。
+// exitMs 是内核测的同时向主控现拉的到出口延迟（拉不到时是它手上记着的）；老内核不带，用覆盖记录里的
 export function probeMap(resp) {
     const out = new Map();
     for (const r of Array.isArray(resp) ? resp : []) {
         if (r && typeof r.ip == 'string') {
-            out.set(r.ip, Number.isFinite(r.ms) ? r.ms : null);
+            out.set(r.ip, { local: Number.isFinite(r.ms) ? r.ms : null, exitMs: Number.isFinite(r.exitMs) ? r.exitMs : undefined });
         }
     }
     return out;
@@ -174,14 +175,16 @@ export function pickRows(entry, records, probe, measuring = false) {
     const pinned = pinnedIp(entry);
     return entry.candidates.map((c) => {
         const healthy = c.healthy === true;
-        const local = !healthy || measuring || probe == null ? undefined : probe.has(c.ip) ? probe.get(c.ip) : null;
+        const p = probe?.get(c.ip);
+        const local = !healthy || measuring || probe == null ? undefined : p ? p.local : null;
+        const exitMs = p && p.exitMs !== undefined ? p.exitMs : c.exitMs;
         return {
             ip: c.ip,
             label: labelOf(entry, c.ip),
             inUse: using.includes(c.ip),
             healthy,
             selected: pinned == c.ip,
-            latency: latencyView({ healthy, local, exitMs: c.exitMs }),
+            latency: latencyView({ healthy, local, exitMs }),
         };
     });
 }

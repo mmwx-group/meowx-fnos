@@ -620,23 +620,43 @@ func (s *Server) panelLogout(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]any{"ok": true})
 }
 
-// POST /api/internal/subscription-changed/{token} {"key","rev","base"}：内核收到主控的订阅变更后回调（只认本机回环来源 +
-// 控制服务启动时生成、交给内核的随机凭证）。马上回、后台重拉
+// POST /api/internal/subscription-changed/{token}：内核的 hook（只认本机回环来源 + 控制服务启动时生成、交给内核的随机凭证）。
+//   - {"kind":"subscription_changed","key","rev","base"}（老内核不带 kind）：主控的订阅变了，马上回、后台重拉
+//   - {"kind":"entry_pin_released","panel","chainId","ip","name"?,"group"?,"reason","following","ips","at"}：
+//     管理员固定的入口被自动回退（miaomiaowuC/Design/entry-pick.md §2），记下来给网页提示
 func (s *Server) subscriptionChanged(w http.ResponseWriter, r *http.Request) {
 	host, _, _ := net.SplitHostPort(r.RemoteAddr)
 	if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() || !s.App.RealtimeHookTokenOK(r.PathValue("token")) {
 		writeErr(w, http.StatusForbidden, errors.New("forbidden"))
 		return
 	}
+	// 同一个地址收两种事件，按 kind 分（内核 2026-12 起带 kind；没有 kind 的旧正文 = 订阅变更）。
+	// 入口固定解除的正文没有 key，当成订阅变更会去重拉这个主控的全部订阅，所以必须先分
 	var body struct {
+		Kind string `json:"kind"`
+		// kind = subscription_changed
 		Key  string `json:"key"`
 		Rev  string `json:"rev"`
 		Base string `json:"base"`
+		// kind = entry_pin_released
+		app.EntryPinNotice
 	}
 	if !readJSON(w, r, &body) {
 		return
 	}
-	go s.App.OnSubscriptionChanged(body.Base, body.Key, body.Rev)
+	switch body.Kind {
+	case "", "subscription_changed":
+		go s.App.OnSubscriptionChanged(body.Base, body.Key, body.Rev)
+	case "entry_pin_released":
+		if body.ChainID == 0 || body.IP == "" {
+			writeErr(w, http.StatusBadRequest, errors.New("要有 chainId 与 ip"))
+			return
+		}
+		body.EntryPinNotice.Seq = 0
+		s.App.OnEntryPinReleased(body.EntryPinNotice)
+	default:
+		// 以后新加的事件：老控制服务不认，忽略（别当成订阅变更）
+	}
 	writeJSON(w, map[string]any{"ok": true})
 }
 

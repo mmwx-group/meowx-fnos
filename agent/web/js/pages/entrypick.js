@@ -23,7 +23,8 @@ const InfoIcon = () => html`<svg viewBox="0 0 24 24" width="14" height="14" aria
 // 内核接口的链参数：多个主控同 chainId 时靠 source 分
 const chainBody = (entry) => ({ chainId: entry.chainId, ...(entry.source ? { source: entry.source } : {}) });
 
-// 气泡内容（外框与摆放用节点页的 .xpop）。打开时测一次本机延迟、顺带重取覆盖表（拿内核手上最新的到出口延迟）
+// 气泡内容（外框与摆放用节点页的 .xpop）。打开时测一次本机延迟（内核同时向主控现拉到出口延迟，整次约 5 秒内），
+// 测完重取一次覆盖表（内核按拉到的状态补上了候选的健康状况）
 export function EntryPick({ name, entry, records, reload }) {
     const [probe, setProbe] = useState(null);   // IP → 毫秒 | null（超时）；null = 还没测过
     const [measuring, setMeasuring] = useState(false);
@@ -34,8 +35,8 @@ export function EntryPick({ name, entry, records, reload }) {
     const measure = async () => {
         setMeasuring(true);
         try {
-            const [r] = await Promise.all([post('/core/meowx/entries/probe', chainBody(entry)), reload()]);
-            setProbe(probeMap(r));
+            setProbe(probeMap(await post('/core/meowx/entries/probe', chainBody(entry))));
+            await reload();
         } catch (err) {
             setProbe(new Map());
             toast(`测本机延迟失败：${stripPeriod(err.message)}`, 'warn');
@@ -110,7 +111,7 @@ export function EntryPick({ name, entry, records, reload }) {
         </div>`;
 }
 
-// 自动回退的提醒：控制服务从内核输出里认出「固定的入口 … 不可用」那一行，经 /api/status 的 entry_pin 交来（带递增序号）。
+// 自动回退的提醒：内核经 hook 告诉控制服务（kind = entry_pin_released），经 /api/status 的 entry_pin 交来（带递增序号）。
 // 只提醒这个网页打开之后才发生的；「换一个入口」去节点页打开那条链的气泡
 let seenSeq = null;
 
@@ -138,7 +139,7 @@ export function EntryPinAlert({ go }) {
     const t = releaseText(shown);
     const close = () => setShown(null);
     const another = () => {
-        update({ entryFocus: { chainId: shown.chainId, at: Date.now() } });
+        update({ entryFocus: { chainId: shown.chainId, source: shown.panel || '', at: Date.now() } });
         close();
         go('nodes');
     };
