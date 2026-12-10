@@ -3016,6 +3016,38 @@ code,
     }
 }
 
+/* 主控登记的 po0 在本机修改（规格 miaomiaowuC/Design/po0-panel-override.md）：本机关掉的那行变灰；行尾的开关与按钮竖直居中 */
+.item.is-off .item__main {
+    opacity: .55;
+}
+
+.item__actions .switch {
+    align-self: center;
+}
+
+.po0edit__enable {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-top: 16px;
+    font-size: 14px;
+    cursor: pointer;
+}
+
+.po0edit__reset {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+    margin-top: 16px;
+    padding-top: 14px;
+    border-top: 1px solid var(--stroke);
+}
+
+.po0edit__reset .hint {
+    margin: 0;
+}
+
 /* ---------- 本地规则（连接页「选去向」、本地规则页、同步到主控；规格 miaomiaowuC/Design/local-rules.md） ---------- */
 
 /* 去向文字：直连绿、代理强调色、拒绝红；不生效的灰色删除线 */
