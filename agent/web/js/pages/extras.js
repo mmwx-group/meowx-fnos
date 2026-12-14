@@ -154,8 +154,81 @@ function NoteEditor({ note, sub, onSave, onCancel }) {
     </div>`;
 }
 
+// 编辑主控登记的一台 po0（规格 miaomiaowuC/Design/po0-panel-override.md §4）：地址 / token（密码框）/ 槽位 /「启用」，每栏下面写主控给的
+// 原值（token 脱敏）。预填当前的有效值；token 留空 = 不改（网页拿不到完整 token），槽位留空 = 不带槽位；与主控相同的值不记成修改（内核里比）。
+// 校验不过就地提示、不保存；有本机修改时有「恢复主控配置」。onSubmit(body) 成功时由卡片关掉对话框，失败抛错、在这里显示
+function Po0PanelDialog({ server, onSubmit, onClose }) {
+    const origin = server.origin ?? {};
+    const [address, setAddress] = useState(server.host ?? '');
+    const [token, setToken] = useState('');
+    const [slot, setSlot] = useState(server.slot != null ? String(server.slot) : '');
+    const [enabled, setEnabled] = useState(server.enabled !== false);
+    const [error, setError] = useState('');
+    const [bad, setBad] = useState({});
+    const currentToken = String(server.token ?? '').replace(/@[0-9]+$/, '');
+    const run = async (body) => {
+        setError('');
+        try {
+            await onSubmit(body);
+        } catch (err) {
+            setError(stripPeriod(err.message) || '操作失败');
+        }
+    };
+    const save = () => {
+        const a = address.trim(), t = token.trim(), n = slot.trim();
+        const b = {
+            address: !/^[\[\]A-Za-z0-9.:\/_-]{1,255}$/.test(a),
+            token: t != '' && !/^pgnfw_[A-Za-z0-9_-]{4,200}$/.test(t),
+            slot: !/^[0-9]{0,2}$/.test(n),
+        };
+        setBad(b);
+        if (b.address) {
+            return setError(a ? '地址不合法：填 IP 或域名，可带端口' : '请填写 po0 的加白服务器地址');
+        }
+        if (b.token) {
+            return setError(t.includes('@') ? 'token 不带 @槽位，槽位填在「槽位」一栏' : 'token 应为 pgnfw_ 开头的那一整串');
+        }
+        if (b.slot) {
+            return setError('槽位填 0–99 的整数，留空 = 不带槽位');
+        }
+        return run({ action: 'panel-set', key: server.key, address: a, token: t, slot: n, enabled });
+    };
+    const enter = (e) => {
+        if (e.key == 'Enter') {
+            e.preventDefault();
+            save();
+        }
+    };
+    return html`<${Dialog} title=${server.name || server.host} onClose=${onClose} actions=${html`
+        <${Button} onClick=${onClose}>取消<//>
+        <${Button} kind="primary" onClick=${save}>保存<//>`}>
+        <p class="hint">只改这台设备上的上报，不回写主控。</p>
+        <div class="section-title">地址</div>
+        <input class=${'input mono' + (bad.address ? ' is-invalid' : '')} placeholder="加白服务器地址：IP 或域名，可带端口" spellcheck="false" autocomplete="off"
+            autocapitalize="off" autofocus value=${address} onInput=${(e) => setAddress(e.currentTarget.value)} onKeyDown=${enter} />
+        <p class="hint mono">主控：${origin.address || '—'}</p>
+        <div class="section-title">token</div>
+        <input class=${'input mono' + (bad.token ? ' is-invalid' : '')} type="password" autocomplete="new-password"
+            placeholder=${currentToken ? `留空 = 不改（当前 ${currentToken}）` : 'token，pgnfw_ 开头'}
+            value=${token} onInput=${(e) => setToken(e.currentTarget.value)} onKeyDown=${enter} />
+        <p class="hint mono">主控：${origin.token || '—'}</p>
+        <div class="section-title">槽位</div>
+        <input class=${'input mono' + (bad.slot ? ' is-invalid' : '')} inputmode="numeric" maxlength="2" autocomplete="off" placeholder="留空 = 不带槽位"
+            value=${slot} onInput=${(e) => setSlot(e.currentTarget.value)} onKeyDown=${enter} />
+        <p class="hint mono">主控：${origin.slot != null ? origin.slot : '不带槽位'}</p>
+        <label class="po0edit__enable"><${Switch} label="启用" checked=${enabled} onChange=${setEnabled} />启用（上报这台 po0）</label>
+        ${error && html`<p class="error-text">${error}</p>`}
+        ${server.override && html`<div class="po0edit__reset">
+            <${Button} small kind="danger" onClick=${() => run({ action: 'panel-reset', key: server.key })}>恢复主控配置<//>
+            <span class="hint">删掉本机修改，回到主控下发的配置</span>
+        </div>`}
+    <//>`;
+}
+
 // po0 加白卡（同客户端「流量控制 → po0 加白」+「自定义 po0 服务器」）：每次操作后用回包原地重画；token 只显示脱敏写法。
-// 开着时每台 po0 一行显示上一次上报的结果、「槽位」点开气泡看它的白名单；自己添加的可写备注（有备注时标题是备注）
+// 开着时每台 po0 一行显示上一次上报的结果、「槽位」点开气泡看它的白名单；自己添加的可写备注（有备注时标题是备注）。
+// 主控登记的每台可在本机修改（地址 / token / 槽位 / 开关，规格 po0-panel-override.md）：行上有开关与「编辑」，改过的标「已修改」、
+// 关掉的整行变灰标「已关闭」；只改本机上报，不回写主控
 function Po0Card() {
     const { panel } = useStore();
     const [st, setSt] = useState(null);
@@ -165,37 +238,44 @@ function Po0Card() {
     const [note, setNote] = useState('');
     const [bad, setBad] = useState({});
     const [editing, setEditing] = useState(-1);
-    const editingRef = useRef(-1);
-    editingRef.current = editing;
+    const [panelEditing, setPanelEditing] = useState(null);   // 正在编辑的主控登记条目的键
+    const busyRef = useRef(false);
+    busyRef.current = editing >= 0 || panelEditing != null;
     const alive = useRef(true);
     useEffect(() => () => { alive.current = false; }, []);
+    // 用回包重画；打开开关 / 添加 / 改了主控登记的一台（内核回 report_now）之后控制服务在后台补报：
+    // 过一会儿再取两次状态，把结果补上（正在编辑时不打断）
+    const apply = (res, body) => {
+        setSt(res);
+        setEditing(-1);
+        setPanelEditing(null);
+        if (body.action == 'enable' || body.action == 'add' || res?.report_now) {
+            for (const delay of [5000, 15000]) {
+                setTimeout(() => {
+                    if (!alive.current || busyRef.current) {
+                        return;
+                    }
+                    post('/panel/po0', { action: 'status' }).then((r) => {
+                        if (alive.current && !busyRef.current) {
+                            setSt((cur) => (same(cur, r) ? cur : r));
+                        }
+                    }, () => { });
+                }, delay);
+            }
+        }
+    };
     const act = async (body) => {
         setError('');
         try {
-            const res = await post('/panel/po0', body);
-            setSt(res);
-            setEditing(-1);
-            // 打开开关 / 添加之后控制服务在后台补报：过一会儿再取两次状态，把结果补上（正在改备注时不打断）
-            if (body.action == 'enable' || body.action == 'add') {
-                for (const delay of [5000, 15000]) {
-                    setTimeout(() => {
-                        if (!alive.current || editingRef.current >= 0) {
-                            return;
-                        }
-                        post('/panel/po0', { action: 'status' }).then((r) => {
-                            if (alive.current && editingRef.current < 0) {
-                                setSt((cur) => (same(cur, r) ? cur : r));
-                            }
-                        }, () => { });
-                    }, delay);
-                }
-            }
+            apply(await post('/panel/po0', body), body);
             return true;
         } catch (err) {
             setError(stripPeriod(err.message) || '操作失败');
             return false;
         }
     };
+    // 编辑对话框用：出错抛给对话框就地显示
+    const submitPanel = async (body) => apply(await post('/panel/po0', body), body);
     useEffect(() => { act({ action: 'status' }); }, []);
     if (!st) {
         return html`<${Card} title="po0 加白">${error ? html`<p class="error-text">${error}</p>` : html`<p class="muted">正在载入…</p>`}<//>`;
@@ -221,6 +301,8 @@ function Po0Card() {
     const toggle = html`<${Switch} label="po0 加白" checked=${st.enabled} onChange=${(on) => act({ action: on ? 'enable' : 'disable' })} />`;
     const panelList = st.panel ?? [];
     const custom = st.custom ?? [];
+    // 主控列表刷新后那一台不在了：对话框跟着关
+    const editingServer = panelEditing != null ? panelList.find((s) => s.key == panelEditing) : null;
     return html`<${Card} title="po0 加白" actions=${toggle}
         desc="把 NAS 的出口 IP 上报到 po0 的加白服务器（主控登记的与自己添加的），内核运行时每 10 分钟自动加白；访问这些 po0 的流量一律直连。">
         ${st.enabled && html`
@@ -229,14 +311,28 @@ function Po0Card() {
                 ? html`<p class="hint">登录主控账户后自动获取。</p>`
                 : panelList.length == 0
                     ? html`<p class="hint">这个账户下没有 po0 服务器。</p>`
-                    : html`<div class="list">${panelList.map((s) => html`<div class="item">
-                        <div class="item__main">
-                            <div class="item__mono">${s.name || s.host}</div>
-                            ${s.name && html`<div class="item__meta mono">${s.host}</div>`}
-                            <${ResultLine} r=${s.result} describe=${po0ResultText} />
-                        </div>
-                        <${Po0Slots} title=${s.name || s.host} result=${s.result} />
-                    </div>`)}</div>`}`}
+                    : html`<div class="list">${panelList.map((s) => {
+                        // 本机关掉的：整行变灰、不报，没有结果与槽位；老内核 / 还没重取过列表的老条目没有 key：只能看
+                        const off = s.enabled === false;
+                        return html`<div class=${'item can-wrap' + (off ? ' is-off' : '')}>
+                            <div class="item__main">
+                                <div class="item__title">
+                                    <div class="item__mono">${s.name || s.host}</div>
+                                    ${s.modified && html`<span class="badge">已修改</span>`}
+                                    ${off && html`<span class="badge is-muted">已关闭</span>`}
+                                </div>
+                                ${s.name && html`<div class="item__meta mono">${s.host}</div>`}
+                                ${!off && html`<${ResultLine} r=${s.result} describe=${po0ResultText} />`}
+                            </div>
+                            <div class="item__actions">
+                                ${!off && html`<${Po0Slots} title=${s.name || s.host} result=${s.result} />`}
+                                ${s.key && html`
+                                    <${Switch} label="启用（上报这台 po0）" checked=${!off}
+                                        onChange=${(on) => act({ action: 'panel-set', key: s.key, enabled: on })} />
+                                    <${Button} small onClick=${() => { setError(''); setPanelEditing(s.key); }}>编辑<//>`}
+                            </div>
+                        </div>`;
+                    })}</div>`}`}
         <div class="section-title">自定义 po0 服务器（${custom.length}）</div>
         ${custom.length > 0 && html`<div class="list">${custom.map((s, i) => editing == i
             ? html`<${NoteEditor} note=${s.note} sub=${`${s.address} · ${s.token}`}
@@ -266,6 +362,7 @@ function Po0Card() {
         </form>
         ${error && html`<p class="error-text">${error}</p>`}
         <p class="hint">地址填 po0 的加白服务器地址（IP 或域名，可带端口，如 1.2.3.4 或 fw.example.com:8443），不一定是节点地址；token 在 po0 后台复制。</p>
+        ${editingServer && html`<${Po0PanelDialog} server=${editingServer} onSubmit=${submitPanel} onClose=${() => setPanelEditing(null)} />`}
     <//>`;
 }
 

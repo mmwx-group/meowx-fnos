@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -660,15 +661,21 @@ func (s *Server) subscriptionChanged(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]any{"ok": true})
 }
 
-// POST /api/panel/po0 {"action":"status|enable|disable|fetch|add|note|remove","address","token","index","note"}
-// status 里每台 po0 带上一次上报的结果，自己添加的带备注（规格 miaomiaowuC/Design/po0-ggy-results.md）
+// POST /api/panel/po0 {"action":"status|enable|disable|fetch|add|note|remove|panel-set|panel-reset","address","token","index","note","key","slot","enabled"}
+// status 里每台 po0 带上一次上报的结果，自己添加的带备注（规格 miaomiaowuC/Design/po0-ggy-results.md）。
+// panel-set / panel-reset：主控登记的一台在本机修改 / 恢复（规格 miaomiaowuC/Design/po0-panel-override.md，只改本机上报、不回写主控）：
+// key 是 status 里 panel[].key；address / slot / enabled 没给（null）= 保持当前有效值（行上的开关只给 enabled），token 留空 = 不改，
+// slot 为 "" = 不带槽位
 func (s *Server) panelPo0(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Action  string `json:"action"`
-		Address string `json:"address"`
-		Token   string `json:"token"`
-		Index   int    `json:"index"`
-		Note    string `json:"note"`
+		Action  string  `json:"action"`
+		Address *string `json:"address"`
+		Token   string  `json:"token"`
+		Index   int     `json:"index"`
+		Note    string  `json:"note"`
+		Key     string  `json:"key"`
+		Slot    *string `json:"slot"`
+		Enabled *bool   `json:"enabled"`
 	}
 	if !readJSON(w, r, &body) {
 		return
@@ -677,7 +684,11 @@ func (s *Server) panelPo0(w http.ResponseWriter, r *http.Request) {
 	switch body.Action {
 	case "status", "enable", "disable", "fetch":
 	case "add":
-		args = append(args, body.Address, body.Token)
+		address := ""
+		if body.Address != nil {
+			address = *body.Address
+		}
+		args = append(args, address, body.Token)
 		if note := strings.TrimSpace(body.Note); note != "" {
 			args = append(args, note)
 		}
@@ -685,26 +696,65 @@ func (s *Server) panelPo0(w http.ResponseWriter, r *http.Request) {
 		args = append(args, strconv.Itoa(body.Index), strings.TrimSpace(body.Note))
 	case "remove":
 		args = append(args, strconv.Itoa(body.Index))
+	case "panel-set", "panel-reset":
+		if strings.TrimSpace(body.Key) == "" {
+			writeErr(w, http.StatusBadRequest, errors.New("要有 key"))
+			return
+		}
+		args = append(args, body.Key)
+		if body.Action == "panel-set" {
+			args = append(args, po0PanelFields(body.Address, body.Token, body.Slot, body.Enabled)...)
+		}
 	default:
 		writeErr(w, http.StatusBadRequest, errors.New("未知操作"))
 		return
 	}
 	before := s.App.Settings.Get()
+	urls := s.App.Po0ReportURLs()
 	out, err := s.App.Core.Panel(r.Context(), args...)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, err)
 		return
 	}
-	// po0 列表变了：直连规则跟着变，内核在跑就重载（改备注不动列表）
-	if body.Action != "status" && body.Action != "note" && before.Enabled {
+	// po0 列表变了：直连规则跟着变，内核在跑就重载（改备注不动列表；改主控登记的一台只在实际上报的地址变了时重载）
+	panelEdit := body.Action == "panel-set" || body.Action == "panel-reset"
+	if body.Action != "status" && body.Action != "note" && before.Enabled &&
+		(!panelEdit || !slices.Equal(urls, s.App.Po0ReportURLs())) {
 		_ = s.App.Apply(r.Context())
 	}
-	// 打开开关 / 添加之后在后台补报一次，界面过一会儿就有结果（同 OpenWrt 版）
-	if body.Action == "enable" || body.Action == "add" {
+	// 打开开关 / 添加之后在后台补报一次，界面过一会儿就有结果（同 OpenWrt 版）；改了主控登记的一台时内核说要报（report_now：
+	// 地址 / token / 槽位变了或重新启用）才报
+	var res struct {
+		ReportNow bool `json:"report_now"`
+	}
+	_ = json.Unmarshal(out, &res)
+	if body.Action == "enable" || body.Action == "add" || (panelEdit && res.ReportNow) {
 		s.App.ReportSoon()
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	_, _ = w.Write(out)
+}
+
+// panel po0 panel-set 的 名字=值 参数：没给的字段不传（内核保持当前有效值）；token 留空不传（= 不改）
+func po0PanelFields(address *string, token string, slot *string, enabled *bool) []string {
+	var out []string
+	if address != nil {
+		out = append(out, "address="+strings.TrimSpace(*address))
+	}
+	if t := strings.TrimSpace(token); t != "" {
+		out = append(out, "token="+t)
+	}
+	if slot != nil {
+		out = append(out, "slot="+strings.TrimSpace(*slot))
+	}
+	if enabled != nil {
+		if *enabled {
+			out = append(out, "enabled=1")
+		} else {
+			out = append(out, "enabled=0")
+		}
+	}
+	return out
 }
 
 // POST /api/panel/ggy {"action":"status|enable|disable|add|note|remove|report","token","index","note"}

@@ -68,7 +68,7 @@ Profile：`{id, name, url?, info_url?, user_agent?, from_panel?, updated_at(秒)
 | GET | `/api/panel/subscriptions` | 账户下的订阅（`panel subscriptions`） |
 | POST | `/api/panel/import` | `{url, name}` 导入账户下的一份并切过去 |
 | GET | `/api/node-extras` | 节点页的三网回程奖牌与解锁检测结论（`panel extras <运行配置>`，见下）；`?force=1` 强制重拉 |
-| POST | `/api/panel/po0` | `{action: status\|enable\|disable\|fetch\|add\|note\|remove, address?, token?, index?, note?}`：每台带上一次上报的结果 `result`，自定义的带 `note`（备注，最多 40 字，空 = 清除）；`enable` / `add` 之后后台补报一次 |
+| POST | `/api/panel/po0` | `{action: status\|enable\|disable\|fetch\|add\|note\|remove\|panel-set\|panel-reset, address?, token?, index?, note?, key?, slot?, enabled?}`：每台带上一次上报的结果 `result`，自定义的带 `note`（备注，最多 40 字，空 = 清除）；`enable` / `add` 之后后台补报一次。`panel-set` / `panel-reset`：主控登记的一台在本机修改 / 恢复（规格 miaomiaowuC `Design/po0-panel-override.md`，只改本机上报、不回写主控）——`key` 取 `panel[].key`；`address` / `slot` / `enabled` 不给 = 保持当前有效值，`token` 空 = 不改，`slot` 为 `""` = 不带槽位；`panel[]` 每台带 `key` / `enabled` / `modified` / `origin`（主控原值）/ `override`（本机修改，token 脱敏）；实际上报的地址变了才重载，内核回 `report_now` 时后台补报一次 |
 
 `GET /api/node-extras` 回 `{logged_in, features: {return_routes, unlock_check}, nodes: {节点名: {medal?, routes?, unlocks?}}, failed?, fetched_at?, error?}`：
 内核先问主控 `/user/features`，开着才拉 `/user/return-routes`、`/user/unlocks`，按运行配置里的节点认（名字相同优先，对不上按 type / server / port）；

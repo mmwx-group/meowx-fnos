@@ -213,6 +213,9 @@ func (a *App) MeshDirectChanged(ctx context.Context, before bool) {
 	}
 }
 
+// Po0ReportURLs：po0 实际上报的地址（同 po0ReportURLs），控制接口改了主控登记的一台后据此判断要不要重载
+func (a *App) Po0ReportURLs() []string { return a.po0ReportURLs() }
+
 // po0 实际上报的地址（开着 po0 加白时）：每台 po0 直连
 func (a *App) po0ReportURLs() []string {
 	data, err := os.ReadFile(filepath.Join(a.Core.Paths.Panel, "po0.json"))
