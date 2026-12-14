@@ -1531,7 +1531,8 @@ code,
     font-size: 11px;
 }
 
-/* 三网回程奖牌（无底五角星：金 / 银）与解锁小标（无底锁：全部解锁绿、部分解锁橙开锁，一个都没解锁灰闭锁），点开看气泡 */
+/* 回程 + 解锁合成的信息按钮（无底星芒，颜色取两者里好的一档：金 = 金牌回程或全部解锁、绿 = 部分解锁、灰 = 只有银牌 / 一个都没解锁），
+   点开看气泡；气泡里「回程」一段头行是五角星（金 / 银），「解锁」一段是锁（同一套金 / 绿 / 灰，没有解锁是闭锁） */
 .xmarks {
     flex: none;
     display: inline-flex;
@@ -1575,7 +1576,8 @@ code,
     background: var(--elev2);
 }
 
-.xmark.is-gold {
+.xmark.is-gold,
+.xmark.is-full {
     color: #D99E26;
 }
 
@@ -1583,14 +1585,12 @@ code,
     color: #9EA3AD;
 }
 
-.xmark.is-full {
+.xmark.is-green,
+.xmark.is-partial {
     color: #33A85C;
 }
 
-.xmark.is-partial {
-    color: #ED8F21;
-}
-
+.xmark.is-gray,
 .xmark.is-none {
     color: #8F949E;
 }
@@ -1621,6 +1621,32 @@ code,
 
 .xpop.is-above {
     transform-origin: bottom left;
+}
+
+.xpop__title {
+    margin-bottom: 8px;
+    font-size: 14px;
+    font-weight: 750;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+/* 信息按钮气泡里的「回程」「解锁」两段：段头是小标题（不重复节点名），两段之间一条分隔线 */
+.xpop__sec + .xpop__sec {
+    margin-top: 12px;
+    padding-top: 10px;
+    border-top: 1px solid var(--stroke);
+}
+
+.xpop__sec .xpop__name {
+    font-size: 13px;
+    font-weight: 700;
+}
+
+/* 两段都有时解锁列表矮一点，整个气泡（约 480px）在屏幕上下大多放得下 */
+.xpop__sec + .xpop__sec .xpop__scroll {
+    max-height: min(220px, 32vh);
 }
 
 .xpop__head {
@@ -1805,6 +1831,48 @@ code,
     border-top: 1px solid var(--stroke);
     color: var(--t2);
     font-size: 11.5px;
+}
+
+/* 工具栏「节点小标」下拉：解锁 / 回程 / 转发链入口三个开关 */
+.badgeprefs {
+    position: relative;
+}
+
+.badgeprefs > .btn.is-open {
+    background: var(--elev);
+}
+
+.badgeprefs__menu {
+    position: absolute;
+    z-index: 41;
+    top: calc(100% + 6px);
+    right: 0;
+    width: 230px;
+    padding: 8px 12px 10px;
+    border-radius: 16px;
+    background: var(--elev);
+    border: 1px solid var(--stroke);
+    box-shadow: 0 12px 32px var(--shadow);
+    transform-origin: top right;
+    animation: pop .22s var(--soft-spring);
+}
+
+.badgeprefs__row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    min-height: 38px;
+    font-size: 13.5px;
+    font-weight: 600;
+    cursor: pointer;
+}
+
+.badgeprefs__hint {
+    margin: 4px 0 0;
+    color: var(--t2);
+    font-size: 11.5px;
+    line-height: 1.45;
 }
 
 /* 选转发链入口的气泡（管理员）：头行 + 一行小字 + 单选列表 + 说明 + 按钮 */
