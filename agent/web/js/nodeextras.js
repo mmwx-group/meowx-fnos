@@ -1,5 +1,5 @@
-// 节点的三网回程奖牌与解锁检测结论（GET /api/node-extras，内核 `panel extras` 的结果）→ 节点页的小标与气泡。
-// 口径照 MeowX 客户端（miaomiaowuC App/Shared/Views/MedalBadge.swift、UnlockBadge.swift）。纯函数，不依赖界面框架
+// 节点的三网回程奖牌与解锁检测结论（GET /api/node-extras，内核 `panel extras` 的结果）→ 节点页的信息按钮与气泡。
+// 口径照 MeowX 客户端（miaomiaowuC App/Shared/Views/MedalBadge.swift、UnlockBadge.swift、NodeInfoBadge.swift）。纯函数，不依赖界面框架
 
 // 解锁检测的服务目录：key 与主控 unlock_catalog.go 一一对应，顺序也一致。
 // info = 地区 / 信息类（Apple 地区、Steam 货币、CDN…）：yes 只表示「测到了」，展示重点是 region
@@ -114,3 +114,36 @@ export function routeRows(routes) {
 }
 
 export const MEDAL_LABEL = { gold: '金牌', silver: '银牌' };
+
+// ---------- 回程 + 解锁合成的信息按钮（同 MeowX iOS NodeInfoBadge.swift，2026-12-13） ----------
+
+// 「节点小标」开关（解锁 / 回程 / 转发链入口，缺省全开）只管显示：关掉的那项当作没有。
+// 回 {medal, routes, unlocks}，两项都没有了回 null（不画信息按钮、没有气泡）
+export function shownExtras(info, show) {
+    if (!info) {
+        return null;
+    }
+    const medal = show.route ? info.medal : '';
+    const unlocks = show.unlock ? info.unlocks : [];
+    return medal || unlocks.length ? { medal, routes: medal ? info.routes : [], unlocks } : null;
+}
+
+// 信息按钮的颜色取两者里好的那一档：gold = 金牌回程或全部解锁，green = 部分解锁，gray = 只有银牌回程 / 一个都没解锁
+export function infoTone(info) {
+    const level = info.unlocks.length ? unlockSummary(info.unlocks).level : '';
+    return info.medal == 'gold' || level == 'full' ? 'gold' : level == 'partial' ? 'green' : 'gray';
+}
+
+// 信息按钮的提示文字（title）：「金牌回程 · 部分解锁 3/5 · 点击查看回程与解锁」，只有一种数据时只写那一种
+export function infoTip(info) {
+    const parts = [];
+    if (info.medal) {
+        parts.push(`${MEDAL_LABEL[info.medal]}回程`);
+    }
+    if (info.unlocks.length) {
+        const s = unlockSummary(info.unlocks);
+        parts.push(`${LEVEL_LABEL[s.level]} ${s.unlocked}/${s.total}`);
+    }
+    const what = info.medal && info.unlocks.length ? '回程与解锁' : info.medal ? '三网回程' : '各服务解锁情况';
+    return `${parts.join(' · ')} · 点击查看${what}`;
+}

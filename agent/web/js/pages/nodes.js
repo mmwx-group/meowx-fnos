@@ -1,16 +1,18 @@
 // 节点：代理组（经内核 API），手动选择组可点选成员；单个节点与整组测延迟（测速地址见 ../testurl.js）；
 // 主控指定了入口的节点带一个分叉小标（见 ../entries.js），管理员账号登录时点开能把这台 NAS 固定到转发链的某个入口（./entrypick.js）；喵窝白名单直连的节点（生成运行配置时写了 interface-name: tailscale0，
-// 见 runcfg/meshnodes.go）带「喵窝」小标；主控给了三网回程 / 解锁检测结论的节点带星 / 锁小标，点开看明细（见 ../nodeextras.js）。
+// 见 runcfg/meshnodes.go）带「喵窝」小标；主控给了三网回程 / 解锁检测结论的节点带一颗星芒信息按钮，点开在同一个气泡里看两者（见 ../nodeextras.js）。
+// 小标顺序：喵窝 → 入口 → 信息按钮；工具栏「节点小标」可分别关掉解锁 / 回程 / 转发链入口（只管显示，存在这个浏览器里）。
 // 代理组卡片按宽度多列排，展开的组跨满整行
 import { html, useState, useEffect, useRef, useLayoutEffect } from '../lib.js';
 import { get, put, seg } from '../api.js';
 import { useStore, update, toast, saveSettings } from '../store.js';
-import { Card, Button, Select, TextInput, Dialog } from '../ui.js';
+import { Card, Button, Select, TextInput, Dialog, Switch } from '../ui.js';
 import { delayClass, stripPeriod } from '../util.js';
 import { TEST_URL_PRESETS, effectiveTestUrl, testUrlChoice, checkTestUrl, lastDelay } from '../testurl.js';
 import { entryRecords, entryIndex, entryLines, canPick, pinnedIp, pickTip } from '../entries.js';
 import { EntryIcon, PinIcon, EntryPick } from './entrypick.js';
-import { extrasIndex, unlockSummary, unlockGroups, statusMeta, statusText, serviceMeta, routeRows, LEVEL_LABEL, MEDAL_LABEL } from '../nodeextras.js';
+import { extrasIndex, unlockSummary, unlockGroups, statusMeta, statusText, serviceMeta, routeRows, shownExtras, infoTone, infoTip,
+    LEVEL_LABEL, MEDAL_LABEL } from '../nodeextras.js';
 
 const TIMEOUT = 5000;
 
@@ -73,7 +75,7 @@ function TestUrlPicker({ value, onSaved }) {
     </span>`;
 }
 
-// 回程奖牌：无底的五角星（金 / 银）；解锁：无底的锁（全部解锁绿开锁、部分解锁橙开锁、一个都没解锁灰闭锁）。颜色在 CSS 里
+// 气泡里两段头行的符号：无底的五角星（回程：金 / 银）、锁（解锁：全部解锁金、部分解锁绿开锁，一个都没解锁灰闭锁）。颜色在 CSS 里
 const StarGlyph = ({ size = 14 }) => html`<svg viewBox="0 0 16 16" width=${size} height=${size} aria-hidden="true">
     <path d="M8 1.3 9.76 6.17 14.94 6.34 10.85 9.53 12.29 14.51 8 11.6 3.71 14.51 5.15 9.53 1.06 6.34 6.24 6.17Z"
         fill="currentColor" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" /></svg>`;
@@ -82,36 +84,36 @@ const LockGlyph = ({ open, size = 14 }) => html`<svg viewBox="0 0 16 16" width=$
         stroke-width="1.9" stroke-linecap="round" />
     <rect x="2.6" y="7" width="10.8" height="7.6" rx="2" fill="currentColor" /></svg>`;
 
-const medalTip = (medal) => `${MEDAL_LABEL[medal]}回程 · 点击查看三网回程`;
-const unlockTip = (s) => `${LEVEL_LABEL[s.level]} ${s.unlocked}/${s.total} · 点击查看各服务解锁情况`;
+// 星芒：回程 + 解锁合成的信息按钮（形状同 SF sparkles / Material auto_awesome：一颗大四角星 + 两颗小的）。
+// 不用带圈的 ⓘ：带颜色时像在提示节点出了问题
+const SparkleGlyph = ({ size = 14 }) => html`<svg viewBox="0 0 24 24" width=${size} height=${size} aria-hidden="true" fill="currentColor">
+    <path d="M9.5 3.5Q10.4 11.1 18 12 10.4 12.9 9.5 20.5 8.6 12.9 1 12 8.6 11.1 9.5 3.5Z
+        M18.5 1Q19 4.5 22.5 5 19 5.5 18.5 9 18 5.5 14.5 5 18 4.5 18.5 1Z
+        M18.5 15Q18.9 17.6 21.5 18 18.9 18.4 18.5 21 18.1 18.4 15.5 18 18.1 17.6 18.5 15Z" /></svg>`;
 
-// 节点名旁的星 / 锁小标。inline = 组头「当前：xxx」那一行里（外面整行是展开 / 收起的按钮，里面不能再放按钮：用 span，只能鼠标点）
-function ExtraMarks({ name, info, inline, pop, onOpen }) {
+// 节点名旁的信息按钮（info = shownExtras 的结果，没有就不画）：颜色取回程 / 解锁里好的那一档，点开同一个气泡看两者。
+// inline = 组头「当前：xxx」那一行里（外面整行是展开 / 收起的按钮，里面不能再放按钮：用 span，只能鼠标点）
+function InfoMark({ name, info, inline, pop, onOpen }) {
     if (!info) {
         return null;
     }
     const Tag = inline ? 'span' : 'button';
-    const mark = (kind, cls, tip, glyph) => {
-        const on = pop?.kind == kind && pop?.name == name && pop?.inline == !!inline;
-        return html`<${Tag} type=${inline ? null : 'button'} class=${`xmark ${cls}` + (on ? ' is-open' : '')} title=${tip}
-            aria-label=${tip} aria-haspopup="dialog" aria-expanded=${on} role=${inline ? 'button' : null}
-            onKeyDown=${(e) => e.stopPropagation()}
-            onClick=${(e) => { e.stopPropagation(); onOpen(on ? null : { kind, name, inline: !!inline, anchor: e.currentTarget }); }}>${glyph}<//>`;
-    };
-    const s = info.unlocks.length ? unlockSummary(info.unlocks) : null;
-    return html`<span class=${'xmarks' + (inline ? ' is-inline' : '')}>
-        ${info.medal && mark('medal', `is-${info.medal}`, medalTip(info.medal), html`<${StarGlyph} />`)}
-        ${s && mark('unlock', `is-${s.level}`, unlockTip(s), html`<${LockGlyph} open=${s.level != 'none'} />`)}
-    </span>`;
+    const on = pop?.kind == 'info' && pop?.name == name && pop?.inline == !!inline;
+    const tip = infoTip(info);
+    return html`<span class=${'xmarks' + (inline ? ' is-inline' : '')}><${Tag} type=${inline ? null : 'button'}
+        class=${`xmark is-${infoTone(info)}` + (on ? ' is-open' : '')} title=${tip} aria-label=${tip} aria-haspopup="dialog"
+        aria-expanded=${on} role=${inline ? 'button' : null} onKeyDown=${(e) => e.stopPropagation()}
+        onClick=${(e) => { e.stopPropagation(); onOpen(on ? null : { kind: 'info', name, inline: !!inline, anchor: e.currentTarget }); }}>
+        <${SparkleGlyph} /><//></span>`;
 }
 
-// 三网回程明细：电信 / 联通 / 移动各一行（线路类型 + 地区，优质线路标「优质」）
-function MedalDetail({ name, info }) {
+// 「回程」一段：三网回程明细，电信 / 联通 / 移动各一行（线路类型 + 地区，优质线路标「优质」）
+function RouteSection({ info }) {
     const rows = routeRows(info.routes);
-    return html`
+    return html`<section class="xpop__sec">
         <div class="xpop__head">
             <span class=${`xmark is-${info.medal}`}><${StarGlyph} size=${16} /></span>
-            <span class="xpop__name" title=${name}>${name}</span>
+            <span class="xpop__name">回程</span>
             <span class=${`xpop__tag is-${info.medal}`}>${MEDAL_LABEL[info.medal]}</span>
         </div>
         ${info.routes.length == 0 ? html`<p class="xpop__empty">暂无三网回程数据</p>` : html`<ul class="xpop__rows">
@@ -121,17 +123,19 @@ function MedalDetail({ name, info }) {
                     ${route.region && html`<span class="xpop__region">${route.region}</span>`}
                     ${route.gold && html`<span class="xpop__good">优质</span>`}` : html`<span class="xpop__route is-none">—</span>`}
             </li>`)}
-        </ul>`}`;
+        </ul>`}
+    </section>`;
 }
 
-// 解锁明细：头行「解锁 x/y」→ 按分类（流媒体 / AI / 其他）列服务 + 状态（带地区）→ 页脚说明
-function UnlockDetail({ name, info }) {
+// 「解锁」一段：头行「部分解锁 x/y」（锁的颜色同信息按钮：全部解锁金、部分解锁绿、没有解锁灰）→ 按分类（流媒体 / AI / 其他）
+// 列服务 + 状态（带地区）→ 页脚说明
+function UnlockSection({ info }) {
     const s = unlockSummary(info.unlocks);
-    return html`
+    return html`<section class="xpop__sec">
         <div class="xpop__head">
             <span class=${`xmark is-${s.level}`}><${LockGlyph} open=${s.level != 'none'} size=${16} /></span>
-            <span class="xpop__name" title=${name}>${name}</span>
-            <span class="xpop__tag">解锁 ${s.unlocked}/${s.total}</span>
+            <span class="xpop__name">解锁</span>
+            <span class="xpop__tag">${LEVEL_LABEL[s.level]} ${s.unlocked}/${s.total}</span>
         </div>
         <div class="xpop__scroll">${unlockGroups(info.unlocks).map((g) => {
         const gs = unlockSummary(g.entries);
@@ -147,11 +151,82 @@ function UnlockDetail({ name, info }) {
         })}</ul>
             </section>`;
     })}</div>
-        <div class="xpop__foot">结果来自主控，按节点真实出口推断</div>`;
+        <div class="xpop__foot">结果来自主控，按节点真实出口推断</div>
+    </section>`;
+}
+
+// 信息按钮的气泡：最上面节点名（只写一次），下面「回程」「解锁」两段；被关掉 / 主控没给的那段不出现
+function InfoDetail({ name, info }) {
+    return html`<div class="xpop__title" title=${name}>${name}</div>
+        ${info.medal && html`<${RouteSection} info=${info} />`}
+        ${info.unlocks.length > 0 && html`<${UnlockSection} info=${info} />`}`;
+}
+
+// 「节点小标」开关：解锁 / 回程 / 转发链入口，缺省全开；只管显示（数据照常拉），喵窝没有开关。
+// 每个浏览器自己记（localStorage），读写失败（隐私模式、禁用存储）就用缺省、不记
+const BADGE_KEY = 'meowx.nodeBadges';
+const BADGE_ITEMS = [['unlock', '解锁'], ['route', '回程'], ['entry', '转发链入口']];
+function loadBadgePrefs() {
+    const show = { unlock: true, route: true, entry: true };
+    try {
+        const saved = JSON.parse(localStorage.getItem(BADGE_KEY) || '{}');
+        for (const [key] of BADGE_ITEMS) {
+            if (typeof saved?.[key] == 'boolean') {
+                show[key] = saved[key];
+            }
+        }
+    } catch {
+        // 用缺省
+    }
+    return show;
+}
+function saveBadgePrefs(show) {
+    try {
+        localStorage.setItem(BADGE_KEY, JSON.stringify(show));
+    } catch {
+        // 不记
+    }
+}
+
+// 工具栏的「节点小标」下拉：三个开关。点外面 / Esc 关
+function BadgePrefs({ show, onChange, pop, onOpen }) {
+    const [open, setOpen] = useState(false);
+    // 节点上的气泡打开了（它的点击不往外冒）：这个下拉收起
+    useEffect(() => {
+        if (pop) {
+            setOpen(false);
+        }
+    }, [pop]);
+    useEffect(() => {
+        if (!open) {
+            return;
+        }
+        const close = () => setOpen(false);
+        const esc = (e) => { if (e.key == 'Escape') setOpen(false); };
+        document.addEventListener('click', close);
+        document.addEventListener('keydown', esc);
+        return () => {
+            document.removeEventListener('click', close);
+            document.removeEventListener('keydown', esc);
+        };
+    }, [open]);
+    const off = BADGE_ITEMS.filter(([key]) => !show[key]).length;
+    return html`<span class="badgeprefs">
+        <button type="button" class=${'btn small' + (open ? ' is-open' : '')} aria-haspopup="true" aria-expanded=${open}
+            title="节点名旁显示哪些小标（只影响这个浏览器）"
+            onClick=${(e) => { e.stopPropagation(); onOpen(); setOpen(!open); }}>节点小标${off ? ` · 关了 ${off} 项` : ''}</button>
+        ${open && html`<div class="badgeprefs__menu" role="group" aria-label="节点小标" onClick=${(e) => e.stopPropagation()}>
+            ${BADGE_ITEMS.map(([key, label]) => html`<label key=${key} class="badgeprefs__row">
+                <span>${label}</span>
+                <${Switch} label=${label} checked=${show[key]} onChange=${(v) => onChange({ ...show, [key]: v })} />
+            </label>`)}
+            <p class="badgeprefs__hint">只管显示，结论照常从主控取；喵窝小标一直显示</p>
+        </div>`}
+    </span>`;
 }
 
 // 气泡：整页只有一个，挂在页面根上（绝对定位、按小标的位置摆，下面放不下就往上弹）；点外面 / Esc 关。
-// kind：medal 三网回程 / unlock 解锁 / entry 选转发链入口（children 是内容）
+// kind：info 回程与解锁（info 是 shownExtras 的结果）/ entry 选转发链入口（children 是内容）
 function ExtraPop({ pop, info, rootRef, onClose, children }) {
     const ref = useRef(null);
     const [pos, setPos] = useState(null);
@@ -185,14 +260,15 @@ function ExtraPop({ pop, info, rootRef, onClose, children }) {
         };
     }, []);
     const style = pos ? `left:${pos.left}px;top:${pos.top}px` : 'left:0;top:0;visibility:hidden';
-    const label = { medal: `${pop.name} 的三网回程`, unlock: `${pop.name} 的解锁情况`, entry: `${pop.name} 的转发链入口` }[pop.kind];
-    return html`<div ref=${ref} class=${'xpop' + (pop.kind == 'unlock' ? ' is-wide' : pop.kind == 'entry' ? ' is-entry' : '') + (pos && !pos.below ? ' is-above' : '')}
+    const entry = pop.kind == 'entry';
+    const label = entry ? `${pop.name} 的转发链入口` : `${pop.name} 的回程与解锁`;
+    return html`<div ref=${ref} class=${'xpop' + (entry ? ' is-entry' : info.unlocks.length ? ' is-wide' : '') + (pos && !pos.below ? ' is-above' : '')}
         style=${style} role="dialog" aria-label=${label} onClick=${(e) => e.stopPropagation()}>
-        ${pop.kind == 'entry' ? children : pop.kind == 'medal' ? html`<${MedalDetail} name=${pop.name} info=${info} />` : html`<${UnlockDetail} name=${pop.name} info=${info} />`}
+        ${entry ? children : html`<${InfoDetail} name=${pop.name} info=${info} />`}
     </div>`;
 }
 
-function Group({ group, proxies, testSetting, open, onToggle, onReload, overrides, setOverride, entries, extras, pop, onPop }) {
+function Group({ group, proxies, testSetting, open, onToggle, onReload, overrides, setOverride, entries, extras, show, pop, onPop }) {
     const [testing, setTesting] = useState(false);
     const [busyNode, setBusyNode] = useState('');
     const [tipNode, setTipNode] = useState('');   // 点开了入口提示的节点
@@ -239,7 +315,9 @@ function Group({ group, proxies, testSetting, open, onToggle, onReload, override
     };
 
     const nowDelay = group.now ? delayOf(group.now) : null;
-    const nowEntry = group.now ? entries.get(group.now) : null;
+    // 「节点小标」关掉的那项当作没有：关转发链入口 = 不画入口小标；关回程 / 解锁 = 不参与信息按钮（两个都关 = 没有信息按钮）
+    const entryOf = (name) => (show.entry ? entries.get(name) : null);
+    const nowEntry = group.now ? entryOf(group.now) : null;
     return html`<section class=${'card group' + (open ? ' is-open' : '')} data-group=${group.name}>
         <div class="card__head" style="margin:0">
             <button type="button" class="group__head" aria-expanded=${open} onClick=${onToggle}>
@@ -247,10 +325,10 @@ function Group({ group, proxies, testSetting, open, onToggle, onReload, override
                 <span style="min-width:0;flex:1">
                     <span class="group__name">${group.name}</span>
                     <span class="badge is-muted" style="margin-left:8px">${typeNames[group.type] || group.type}</span>
-                    <div class="group__now">${group.now ? `当前：${group.now}` : ''}${group.now && html`<${ExtraMarks} name=${group.now}
-                        info=${extras.get(group.now)} inline pop=${pop} onOpen=${onPop} />`}${nowEntry && html`<span
+                    <div class="group__now">${group.now ? `当前：${group.now}` : ''}${nowEntry && html`<span
                         class=${'entry-mark is-inline' + (pinnedIp(nowEntry) ? ' is-pinned' : '')} role="img" title=${pickTip(nowEntry)}
-                        aria-label=${pickTip(nowEntry)}>${pinnedIp(nowEntry) ? html`<${PinIcon} />` : html`<${EntryIcon} />`}</span>`}${nowDelay > 0 ? ` · ${nowDelay} ms` : ''} · ${group.all.length} 个成员</div>
+                        aria-label=${pickTip(nowEntry)}>${pinnedIp(nowEntry) ? html`<${PinIcon} />` : html`<${EntryIcon} />`}</span>`}${group.now && html`<${InfoMark}
+                        name=${group.now} info=${shownExtras(extras.get(group.now), show)} inline pop=${pop} onOpen=${onPop} />`}${nowDelay > 0 ? ` · ${nowDelay} ms` : ''} · ${group.all.length} 个成员</div>
                 </span>
             </button>
             <div class="card__actions"><${Button} small kind="soft" onClick=${testAll} disabled=${testing}>${testing ? '测速中…' : '测速'}<//></div>
@@ -259,7 +337,7 @@ function Group({ group, proxies, testSetting, open, onToggle, onReload, override
         const p = proxies[name];
         const d = delayOf(name);
         const on = name == group.now;
-        const entry = entries.get(name);
+        const entry = entryOf(name);
         const tip = entry && pickTip(entry);
         const pickable = canPick(entry);   // 管理员：点开是选择入口的气泡；普通用户：在格子里展开一行
         const pinned = pinnedIp(entry);
@@ -269,7 +347,6 @@ function Group({ group, proxies, testSetting, open, onToggle, onReload, override
                 onClick=${() => pick(name)} onKeyDown=${(e) => (e.key == 'Enter' || e.key == ' ') && (e.preventDefault(), pick(name))}>
                 <div class="node__head">
                     <div class="node__name" title=${name}>${name}</div>
-                    <${ExtraMarks} name=${name} info=${extras.get(name)} pop=${pop} onOpen=${onPop} />
                     ${p?.interface == MESH_IFACE && html`<span class="badge mesh-badge" title="经喵窝连接，不占服务器的 IP 白名单名额">喵窝</span>`}
                     ${entry && html`<button type="button" class=${'entry-mark' + (tipOpen ? ' is-open' : '') + (pinned ? ' is-pinned' : '')} title=${tip}
                         aria-label=${pinned ? '已固定入口' : '主控指定入口'} aria-expanded=${tipOpen} aria-haspopup=${pickable ? 'dialog' : null}
@@ -282,6 +359,7 @@ function Group({ group, proxies, testSetting, open, onToggle, onReload, override
                     setTipNode(tipOpen ? '' : name);
                 }
             }}>${pinned ? html`<${PinIcon} />` : html`<${EntryIcon} />`}</button>`}
+                    <${InfoMark} name=${name} info=${shownExtras(extras.get(name), show)} pop=${pop} onOpen=${onPop} />
                 </div>
                 ${tipOpen && !pickable && html`<div class="node__entry">${entryLines(entry).map((line) => html`<div>${line}</div>`)}</div>`}
                 <div class="node__foot">
@@ -340,7 +418,8 @@ export function Nodes({ active, go }) {
     const [records, setRecords] = useState([]);   // 入口覆盖表里生效的全部记录（选入口时按链找同一条链的记录）
     const [focus, setFocus] = useState(null);   // 要打开选入口气泡的节点 {group, name}（自动回退提醒里点了「换一个入口」）
     const [extras, setExtras] = useState(() => ({ index: new Map(), error: '' }));   // 节点名 → 回程奖牌 / 解锁结论
-    const [pop, setPop] = useState(null);   // 开着的气泡 {kind: medal|unlock, name, inline, anchor}
+    const [pop, setPop] = useState(null);   // 开着的气泡 {kind: info|entry, name, inline | group, anchor}
+    const [show, setShow] = useState(loadBadgePrefs);   // 「节点小标」开关 {unlock, route, entry}
     const rootRef = useRef(null);
 
     const load = async () => {
@@ -398,6 +477,10 @@ export function Nodes({ active, go }) {
             toast('当前配置里没有用这条转发链的节点', 'warn');
             return;
         }
+        if (!show.entry) {
+            toast('「节点小标」里关掉了转发链入口，打开后才能在节点上选入口', 'warn');
+            return;
+        }
         setOpen((o) => ({ ...o, [target.group]: true }));
         setFocus(target);
     }, [active, entryFocus, data]);
@@ -432,8 +515,12 @@ export function Nodes({ active, go }) {
         load();
     };
 
-    const popInfo = pop && pop.kind != 'entry' && extras.index.get(pop.name);
-    const popEntry = pop?.kind == 'entry' && entries.get(pop.name);
+    const popInfo = pop?.kind == 'info' && shownExtras(extras.index.get(pop.name), show);
+    const popEntry = pop?.kind == 'entry' && show.entry && entries.get(pop.name);
+    const changeShow = (next) => {
+        setShow(next);
+        saveBadgePrefs(next);
+    };
     return html`<div class="nodes-page" ref=${rootRef}>
         <div class="toolbar" style="margin-bottom:12px">
             <span class="muted">${groups.length} 个代理组${mode ? ` · 当前${{ rule: '规则', global: '全局', direct: '直连' }[mode] || mode}模式` : ''}${mode == 'direct' ? '（直连模式下不走任何节点）' : ''}${extras.error && html` · <span
@@ -443,6 +530,7 @@ export function Nodes({ active, go }) {
         setTestSetting(url);
         setOverrides({});   // 刚测的结果是旧地址的
     }} />`}
+            <${BadgePrefs} show=${show} onChange=${changeShow} pop=${pop} onOpen=${() => setPop(null)} />
             <${Button} small onClick=${() => setOpen(Object.fromEntries(groups.map((g) => [g.name, true])))}>全部展开<//>
             <${Button} small onClick=${() => setOpen({})}>全部收起<//>
             <${Button} small onClick=${() => { load(); loadExtras(); }}>刷新<//>
@@ -451,7 +539,7 @@ export function Nodes({ active, go }) {
         ${groups.length > 0 && html`<div class="groups">${groups.map((g) => html`<${Group} key=${g.name} group=${g} proxies=${data}
             testSetting=${testSetting} open=${!!open[g.name]}
             onToggle=${() => setOpen((o) => ({ ...o, [g.name]: !o[g.name] }))} onReload=${reload}
-            overrides=${overrides} setOverride=${setOverride} entries=${entries} extras=${extras.index} pop=${pop} onPop=${setPop} />`)}</div>`}
+            overrides=${overrides} setOverride=${setOverride} entries=${entries} extras=${extras.index} show=${show} pop=${pop} onPop=${setPop} />`)}</div>`}
         ${popInfo && html`<${ExtraPop} key=${`${pop.kind}|${pop.name}|${pop.inline}`} pop=${pop} info=${popInfo} rootRef=${rootRef}
             onClose=${() => setPop(null)} />`}
         ${canPick(popEntry) && html`<${ExtraPop} key=${`entry|${pop.group}|${pop.name}`} pop=${pop} rootRef=${rootRef} onClose=${() => setPop(null)}>
