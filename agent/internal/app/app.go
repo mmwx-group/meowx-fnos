@@ -218,18 +218,47 @@ func (a *App) Po0ReportURLs() []string { return a.po0ReportURLs() }
 
 // po0 实际上报的地址（开着 po0 加白时）：每台 po0 直连
 func (a *App) po0ReportURLs() []string {
+	_, urls := a.po0State()
+	return urls
+}
+
+// po0 加白开着没有、实际上报的地址（关着时为空）
+func (a *App) po0State() (bool, []string) {
 	data, err := os.ReadFile(filepath.Join(a.Core.Paths.Panel, "po0.json"))
 	if err != nil {
-		return nil
+		return false, nil
 	}
 	var st struct {
 		Enabled    bool     `json:"enabled"`
 		ReportURLs []string `json:"report_urls"`
 	}
 	if json.Unmarshal(data, &st) != nil || !st.Enabled {
-		return nil
+		return false, nil
 	}
-	return st.ReportURLs
+	return true, st.ReportURLs
+}
+
+// OnPo0Changed：主控的 po0 加白配置可能变了（主控推来的，内核 30 秒内至多叫一次）：开着 po0 加白才重拉列表；
+// 实际上报的地址变了就重载让直连规则跟上，并立刻报一次
+func (a *App) OnPo0Changed() {
+	enabled, before := a.po0State()
+	if !enabled {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	if _, err := a.Core.Panel(ctx, "po0", "fetch"); err != nil {
+		a.Log.Add("agent", "重拉 po0 列表失败："+err.Error())
+		return
+	}
+	if slices.Equal(a.po0ReportURLs(), before) {
+		return
+	}
+	a.Log.Add("agent", "po0 列表变了，重载")
+	if a.Settings.Get().Enabled {
+		_ = a.Apply(ctx)
+	}
+	a.ReportSoon()
 }
 
 // Apply 按当前设置起停内核：关着就停；开着就生成运行配置（失败时运行中的不动）再重启内核

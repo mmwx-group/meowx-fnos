@@ -625,13 +625,14 @@ func (s *Server) panelLogout(w http.ResponseWriter, r *http.Request) {
 //   - {"kind":"subscription_changed","key","rev","base"}（老内核不带 kind）：主控的订阅变了，马上回、后台重拉
 //   - {"kind":"entry_pin_released","panel","chainId","ip","name"?,"group"?,"reason","following","ips","at"}：
 //     管理员固定的入口被自动回退（miaomiaowuC/Design/entry-pick.md §2），记下来给网页提示
+//   - {"kind":"po0_changed","base"}：主控的 po0 加白配置可能变了（miaomiaowuC/Design/po0-v2-clients.md §5），马上回、后台重拉列表
 func (s *Server) subscriptionChanged(w http.ResponseWriter, r *http.Request) {
 	host, _, _ := net.SplitHostPort(r.RemoteAddr)
 	if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() || !s.App.RealtimeHookTokenOK(r.PathValue("token")) {
 		writeErr(w, http.StatusForbidden, errors.New("forbidden"))
 		return
 	}
-	// 同一个地址收两种事件，按 kind 分（内核 2026-12 起带 kind；没有 kind 的旧正文 = 订阅变更）。
+	// 同一个地址收几种事件，按 kind 分（内核 2026-12 起带 kind；没有 kind 的旧正文 = 订阅变更）。
 	// 入口固定解除的正文没有 key，当成订阅变更会去重拉这个主控的全部订阅，所以必须先分
 	var body struct {
 		Kind string `json:"kind"`
@@ -655,27 +656,32 @@ func (s *Server) subscriptionChanged(w http.ResponseWriter, r *http.Request) {
 		}
 		body.EntryPinNotice.Seq = 0
 		s.App.OnEntryPinReleased(body.EntryPinNotice)
+	case "po0_changed":
+		go s.App.OnPo0Changed()
 	default:
 		// 以后新加的事件：老控制服务不认，忽略（别当成订阅变更）
 	}
 	writeJSON(w, map[string]any{"ok": true})
 }
 
-// POST /api/panel/po0 {"action":"status|enable|disable|fetch|add|note|remove|panel-set|panel-reset","address","token","index","note","key","slot","enabled"}
+// POST /api/panel/po0 {"action":"status|enable|disable|fetch|add|add-v2|note|remove|panel-set|panel-reset","address","service_id","token","index","note","key","version","slot","enabled"}
+// 自己添加的：add 给 address（v1 接口）、add-v2 给 service_id（v2 接口，规格 miaomiaowuC/Design/po0-v2-clients.md）。
 // status 里每台 po0 带上一次上报的结果，自己添加的带备注（规格 miaomiaowuC/Design/po0-ggy-results.md）。
 // panel-set / panel-reset：主控登记的一台在本机修改 / 恢复（规格 miaomiaowuC/Design/po0-panel-override.md，只改本机上报、不回写主控）：
-// key 是 status 里 panel[].key；address / slot / enabled 没给（null）= 保持当前有效值（行上的开关只给 enabled），token 留空 = 不改，
+// key 是 status 里 panel[].key；version（v1 / v2）/ address / service_id / slot / enabled 没给（null）= 保持当前有效值（行上的开关只给 enabled），token 留空 = 不改，
 // slot 为 "" = 不带槽位
 func (s *Server) panelPo0(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Action  string  `json:"action"`
-		Address *string `json:"address"`
-		Token   string  `json:"token"`
-		Index   int     `json:"index"`
-		Note    string  `json:"note"`
-		Key     string  `json:"key"`
-		Slot    *string `json:"slot"`
-		Enabled *bool   `json:"enabled"`
+		Action    string  `json:"action"`
+		Version   *string `json:"version"`
+		Address   *string `json:"address"`
+		ServiceID *string `json:"service_id"`
+		Token     string  `json:"token"`
+		Index     int     `json:"index"`
+		Note      string  `json:"note"`
+		Key       string  `json:"key"`
+		Slot      *string `json:"slot"`
+		Enabled   *bool   `json:"enabled"`
 	}
 	if !readJSON(w, r, &body) {
 		return
@@ -683,12 +689,15 @@ func (s *Server) panelPo0(w http.ResponseWriter, r *http.Request) {
 	args := []string{"po0", body.Action}
 	switch body.Action {
 	case "status", "enable", "disable", "fetch":
-	case "add":
-		address := ""
-		if body.Address != nil {
-			address = *body.Address
+	case "add", "add-v2":
+		target := body.Address
+		if body.Action == "add-v2" {
+			target = body.ServiceID
 		}
-		args = append(args, address, body.Token)
+		if target == nil {
+			target = new(string)
+		}
+		args = append(args, *target, body.Token)
 		if note := strings.TrimSpace(body.Note); note != "" {
 			args = append(args, note)
 		}
@@ -703,7 +712,7 @@ func (s *Server) panelPo0(w http.ResponseWriter, r *http.Request) {
 		}
 		args = append(args, body.Key)
 		if body.Action == "panel-set" {
-			args = append(args, po0PanelFields(body.Address, body.Token, body.Slot, body.Enabled)...)
+			args = append(args, po0PanelFields(body.Version, body.Address, body.ServiceID, body.Token, body.Slot, body.Enabled)...)
 		}
 	default:
 		writeErr(w, http.StatusBadRequest, errors.New("未知操作"))
@@ -723,12 +732,12 @@ func (s *Server) panelPo0(w http.ResponseWriter, r *http.Request) {
 		_ = s.App.Apply(r.Context())
 	}
 	// 打开开关 / 添加之后在后台补报一次，界面过一会儿就有结果（同 OpenWrt 版）；改了主控登记的一台时内核说要报（report_now：
-	// 地址 / token / 槽位变了或重新启用）才报
+	// 版本 / 地址 / serviceId / token / 槽位变了或重新启用）才报
 	var res struct {
 		ReportNow bool `json:"report_now"`
 	}
 	_ = json.Unmarshal(out, &res)
-	if body.Action == "enable" || body.Action == "add" || (panelEdit && res.ReportNow) {
+	if body.Action == "enable" || body.Action == "add" || body.Action == "add-v2" || (panelEdit && res.ReportNow) {
 		s.App.ReportSoon()
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -736,10 +745,16 @@ func (s *Server) panelPo0(w http.ResponseWriter, r *http.Request) {
 }
 
 // panel po0 panel-set 的 名字=值 参数：没给的字段不传（内核保持当前有效值）；token 留空不传（= 不改）
-func po0PanelFields(address *string, token string, slot *string, enabled *bool) []string {
+func po0PanelFields(version, address, serviceID *string, token string, slot *string, enabled *bool) []string {
 	var out []string
+	if version != nil {
+		out = append(out, "version="+strings.TrimSpace(*version))
+	}
 	if address != nil {
 		out = append(out, "address="+strings.TrimSpace(*address))
+	}
+	if serviceID != nil {
+		out = append(out, "service_id="+strings.TrimSpace(*serviceID))
 	}
 	if t := strings.TrimSpace(token); t != "" {
 		out = append(out, "token="+t)

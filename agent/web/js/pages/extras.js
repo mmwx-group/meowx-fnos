@@ -3,8 +3,8 @@
 import { html, useState, useEffect, useRef } from '../lib.js';
 import { post } from '../api.js';
 import { useStore } from '../store.js';
-import { Card, Button, Switch, Dialog } from '../ui.js';
-import { stripPeriod, relativeTime, reportTime, same } from '../util.js';
+import { Card, Button, Switch, Dialog, Segmented } from '../ui.js';
+import { stripPeriod, relativeTime, reportTime, same, parsePo0Link, validServiceId } from '../util.js';
 
 // ---------- po0 / GGY 加白：结果、槽位气泡、备注（规格 miaomiaowuC/Design/po0-ggy-results.md，五端同一份） ----------
 
@@ -23,9 +23,24 @@ function po0ResultText(r) {
     case 'slotConflict':
         return { text: '槽位冲突：本机 IP 已在这台 po0 的其它槽位，先到 po0 面板删除旧槽位', cls: 'error-text' };
     case 'invalidToken':
-        return { text: 'token 无效', cls: 'error-text' };
+        return { text: stripPeriod(r.message) || 'token 无效', cls: 'error-text' };   // v2 带原因，v1 没有
     }
     return { text: `失败：${stripPeriod(r.message) || '操作失败'}`, cls: 'error-text' };
+}
+
+// po0 的两个接口版本（规格 miaomiaowuC/Design/po0-v2-clients.md）：v1 填上报地址，v2 填 serviceId
+const PO0_VERSIONS = [['v1', 'v1'], ['v2', 'v2']];
+const PO0_V2_HINT = 'v2 经 Cloudflare 加白，它看到的出口可能和连节点时不同（蜂窝网络常见），加白后仍可能连不上。';
+
+// 列表里这一台的去处：v1 写地址，v2 的主机全都一样、写 serviceId
+function po0Endpoint(s, address) {
+    return s.version == 'v2' ? `v2 · serviceId ${s.service_id ?? '—'}` : (address || '—');
+}
+
+// 选中的版本缺地址 / serviceId / token 所以这台不报（不会悄悄换另一个版本）；不缺时是上一次的结果
+function Po0Status({ server }) {
+    const missing = { address: '缺上报地址', service_id: '缺 serviceId', token: '缺 token' }[server.missing];
+    return missing ? html`<div class="item__meta warn-text">不上报：${missing}</div>` : html`<${ResultLine} r=${server.result} describe=${po0ResultText} />`;
 }
 
 // GGY 一个 token 上一次的结果（老内核没有 kind：按 ok / invalid 推）
@@ -154,12 +169,15 @@ function NoteEditor({ note, sub, onSave, onCancel }) {
     </div>`;
 }
 
-// 编辑主控登记的一台 po0（规格 miaomiaowuC/Design/po0-panel-override.md §4）：地址 / token（密码框）/ 槽位 /「启用」，每栏下面写主控给的
-// 原值（token 脱敏）。预填当前的有效值；token 留空 = 不改（网页拿不到完整 token），槽位留空 = 不带槽位；与主控相同的值不记成修改（内核里比）。
+// 编辑主控登记的一台 po0（规格 miaomiaowuC/Design/po0-panel-override.md §4、po0-v2-clients.md §4）：接口版本、地址（v1）或 serviceId（v2）/
+// token（密码框）/ 槽位 /「启用」，每栏下面写主控给的原值（token 脱敏）。切来切去另一种填的值留着，保存时一起交（不合法就不交）；
+// 几个框都认整条上报链接，拆开填好。老内核的状态里没有 version：只有 v1。预填当前的有效值；token 留空 = 不改（网页拿不到完整 token），槽位留空 = 不带槽位；与主控相同的值不记成修改（内核里比）。
 // 校验不过就地提示、不保存；有本机修改时有「恢复主控配置」。onSubmit(body) 成功时由卡片关掉对话框，失败抛错、在这里显示
 function Po0PanelDialog({ server, onSubmit, onClose }) {
     const origin = server.origin ?? {};
+    const [version, setVersion] = useState(server.version ?? 'v1');
     const [address, setAddress] = useState(server.host ?? '');
+    const [serviceId, setServiceId] = useState(server.service_id != null ? String(server.service_id) : '');
     const [token, setToken] = useState('');
     const [slot, setSlot] = useState(server.slot != null ? String(server.slot) : '');
     const [enabled, setEnabled] = useState(server.enabled !== false);
@@ -174,15 +192,40 @@ function Po0PanelDialog({ server, onSubmit, onClose }) {
             setError(stripPeriod(err.message) || '操作失败');
         }
     };
+    const input = (value, set) => (e) => {
+        const link = parsePo0Link(e.currentTarget.value);
+        if (!link) {
+            return set(e.currentTarget.value);
+        }
+        if (link.error || (link.version == 'v2' && !server.version)) {
+            set(e.currentTarget.value);
+            return setError(link.error || '正在用的内核还不支持 v2');
+        }
+        e.currentTarget.value = value;   // 拆出来的与现在的相同时不会重画，框里别留着整条链接
+        setError('');
+        setVersion(link.version);
+        if (link.version == 'v2') {
+            setServiceId(link.serviceId);
+        } else {
+            setAddress(link.address);
+        }
+        setToken(link.token);
+        setSlot(link.slot);
+    };
     const save = () => {
-        const a = address.trim(), t = token.trim(), n = slot.trim();
+        const v2 = version == 'v2';
+        const a = address.trim(), id = serviceId.trim(), t = token.trim(), n = slot.trim();
         const b = {
             address: !/^[\[\]A-Za-z0-9.:\/_-]{1,255}$/.test(a),
+            serviceId: !validServiceId(id),
             token: t != '' && !/^pgnfw_[A-Za-z0-9_-]{4,200}$/.test(t),
             slot: !/^[0-9]{0,2}$/.test(n),
         };
-        setBad(b);
-        if (b.address) {
+        setBad({ ...b, address: !v2 && b.address, serviceId: v2 && b.serviceId });
+        if (v2 && b.serviceId) {
+            return setError('serviceId 应为正整数');
+        }
+        if (!v2 && b.address) {
             return setError(a ? '地址不合法：填 IP 或域名，可带端口' : '请填写 po0 的加白服务器地址');
         }
         if (b.token) {
@@ -191,7 +234,11 @@ function Po0PanelDialog({ server, onSubmit, onClose }) {
         if (b.slot) {
             return setError('槽位填 0–99 的整数，留空 = 不带槽位');
         }
-        return run({ action: 'panel-set', key: server.key, address: a, token: t, slot: n, enabled });
+        return run({
+            action: 'panel-set', key: server.key, token: t, slot: n, enabled,
+            ...(!b.address && { address: a }),
+            ...(server.version && { version, ...(!b.serviceId && { service_id: id }) }),
+        });
     };
     const enter = (e) => {
         if (e.key == 'Enter') {
@@ -199,18 +246,27 @@ function Po0PanelDialog({ server, onSubmit, onClose }) {
             save();
         }
     };
-    return html`<${Dialog} title=${server.name || server.host} onClose=${onClose} actions=${html`
+    return html`<${Dialog} title=${server.name || po0Endpoint(server, server.host)} onClose=${onClose} actions=${html`
         <${Button} onClick=${onClose}>取消<//>
         <${Button} kind="primary" onClick=${save}>保存<//>`}>
         <p class="hint">只改这台设备上的上报，不回写主控。</p>
-        <div class="section-title">地址</div>
-        <input class=${'input mono' + (bad.address ? ' is-invalid' : '')} placeholder="加白服务器地址：IP 或域名，可带端口" spellcheck="false" autocomplete="off"
-            autocapitalize="off" autofocus value=${address} onInput=${(e) => setAddress(e.currentTarget.value)} onKeyDown=${enter} />
-        <p class="hint mono">主控：${origin.address || '—'}</p>
+        ${server.version && html`<div class="section-title">接口版本</div>
+            <${Segmented} value=${version} onChange=${setVersion} options=${PO0_VERSIONS} />
+            <p class="hint mono">主控：${origin.version || 'v1'}</p>`}
+        ${version == 'v2'
+            ? html`<div class="section-title">serviceId</div>
+                <input key="serviceId" class=${'input mono' + (bad.serviceId ? ' is-invalid' : '')} placeholder="serviceId，正整数" spellcheck="false" autocomplete="off"
+                    autofocus value=${serviceId} onInput=${input(serviceId, setServiceId)} onKeyDown=${enter} />
+                <p class="hint mono">主控：${origin.service_id ?? '—'}</p>
+                <p class="hint">${PO0_V2_HINT}</p>`
+            : html`<div class="section-title">地址</div>
+                <input key="address" class=${'input mono' + (bad.address ? ' is-invalid' : '')} placeholder="加白服务器地址：IP 或域名，可带端口" spellcheck="false" autocomplete="off"
+                    autocapitalize="off" autofocus value=${address} onInput=${input(address, setAddress)} onKeyDown=${enter} />
+                <p class="hint mono">主控：${origin.address || '—'}</p>`}
         <div class="section-title">token</div>
         <input class=${'input mono' + (bad.token ? ' is-invalid' : '')} type="password" autocomplete="new-password"
             placeholder=${currentToken ? `留空 = 不改（当前 ${currentToken}）` : 'token，pgnfw_ 开头'}
-            value=${token} onInput=${(e) => setToken(e.currentTarget.value)} onKeyDown=${enter} />
+            value=${token} onInput=${input(token, setToken)} onKeyDown=${enter} />
         <p class="hint mono">主控：${origin.token || '—'}</p>
         <div class="section-title">槽位</div>
         <input class=${'input mono' + (bad.slot ? ' is-invalid' : '')} inputmode="numeric" maxlength="2" autocomplete="off" placeholder="留空 = 不带槽位"
@@ -227,13 +283,15 @@ function Po0PanelDialog({ server, onSubmit, onClose }) {
 
 // po0 加白卡（同客户端「流量控制 → po0 加白」+「自定义 po0 服务器」）：每次操作后用回包原地重画；token 只显示脱敏写法。
 // 开着时每台 po0 一行显示上一次上报的结果、「槽位」点开气泡看它的白名单；自己添加的可写备注（有备注时标题是备注）。
-// 主控登记的每台可在本机修改（地址 / token / 槽位 / 开关，规格 po0-panel-override.md）：行上有开关与「编辑」，改过的标「已修改」、
+// 主控登记的每台可在本机修改（接口版本 / 地址 / serviceId / token / 槽位 / 开关，规格 po0-panel-override.md）：行上有开关与「编辑」，改过的标「已修改」、
 // 关掉的整行变灰标「已关闭」；只改本机上报，不回写主控
 function Po0Card() {
     const { panel } = useStore();
     const [st, setSt] = useState(null);
     const [error, setError] = useState('');
+    const [version, setVersion] = useState('v1');   // 添加表单选的接口版本
     const [address, setAddress] = useState('');
+    const [serviceId, setServiceId] = useState('');
     const [token, setToken] = useState('');
     const [note, setNote] = useState('');
     const [bad, setBad] = useState({});
@@ -249,7 +307,7 @@ function Po0Card() {
         setSt(res);
         setEditing(-1);
         setPanelEditing(null);
-        if (body.action == 'enable' || body.action == 'add' || res?.report_now) {
+        if (body.action == 'enable' || body.action == 'add' || body.action == 'add-v2' || res?.report_now) {
             for (const delay of [5000, 15000]) {
                 setTimeout(() => {
                     if (!alive.current || busyRef.current) {
@@ -280,20 +338,39 @@ function Po0Card() {
     if (!st) {
         return html`<${Card} title="po0 加白">${error ? html`<p class="error-text">${error}</p>` : html`<p class="muted">正在载入…</p>`}<//>`;
     }
+    // 几个框都认整条上报链接：拆开填好，并切到对应的版本
+    const input = (value, set) => (e) => {
+        const link = parsePo0Link(e.currentTarget.value);
+        if (!link || link.error) {
+            set(e.currentTarget.value);
+            return link && setError(link.error);
+        }
+        e.currentTarget.value = value;   // 拆出来的与现在的相同时不会重画，框里别留着整条链接
+        setError('');
+        setVersion(link.version);
+        if (link.version == 'v2') {
+            setServiceId(link.serviceId);
+        } else {
+            setAddress(link.address);
+        }
+        setToken(link.token + (link.slot != '' ? '@' + link.slot : ''));
+    };
     const add = async () => {
-        const a = address.trim(), t = token.trim();
+        const v2 = version == 'v2';
+        const a = address.trim(), id = serviceId.trim(), t = token.trim();
         const badToken = !/^pgnfw_[A-Za-z0-9_-]{4,200}(@[0-9]{1,2})?$/.test(t);
-        setBad({ address: !a, token: badToken });
-        if (!a) {
-            setError('请填写 po0 的加白服务器地址');
+        setBad({ address: !v2 && !a, serviceId: v2 && !validServiceId(id), token: badToken });
+        if (v2 ? !validServiceId(id) : !a) {
+            setError(v2 ? 'serviceId 应为正整数' : '请填写 po0 的加白服务器地址');
             return;
         }
         if (badToken) {
             setError('token 不对：应为 pgnfw_ 开头的那一整串，可带 @槽位');
             return;
         }
-        if (await act({ action: 'add', address: a, token: t, note: note.trim() })) {
+        if (await act({ ...(v2 ? { action: 'add-v2', service_id: id } : { action: 'add', address: a }), token: t, note: note.trim() })) {
             setAddress('');
+            setServiceId('');
             setToken('');
             setNote('');
         }
@@ -314,18 +391,19 @@ function Po0Card() {
                     : html`<div class="list">${panelList.map((s) => {
                         // 本机关掉的：整行变灰、不报，没有结果与槽位；老内核 / 还没重取过列表的老条目没有 key：只能看
                         const off = s.enabled === false;
+                        const endpoint = po0Endpoint(s, s.host);
                         return html`<div class=${'item can-wrap' + (off ? ' is-off' : '')}>
                             <div class="item__main">
                                 <div class="item__title">
-                                    <div class="item__mono">${s.name || s.host}</div>
+                                    <div class="item__mono">${s.name || endpoint}</div>
                                     ${s.modified && html`<span class="badge">已修改</span>`}
                                     ${off && html`<span class="badge is-muted">已关闭</span>`}
                                 </div>
-                                ${s.name && html`<div class="item__meta mono">${s.host}</div>`}
-                                ${!off && html`<${ResultLine} r=${s.result} describe=${po0ResultText} />`}
+                                ${s.name && html`<div class="item__meta mono">${endpoint}</div>`}
+                                ${!off && html`<${Po0Status} server=${s} />`}
                             </div>
                             <div class="item__actions">
-                                ${!off && html`<${Po0Slots} title=${s.name || s.host} result=${s.result} />`}
+                                ${!off && html`<${Po0Slots} title=${s.name || endpoint} result=${s.result} />`}
                                 ${s.key && html`
                                     <${Switch} label="启用（上报这台 po0）" checked=${!off}
                                         onChange=${(on) => act({ action: 'panel-set', key: s.key, enabled: on })} />
@@ -335,32 +413,38 @@ function Po0Card() {
                     })}</div>`}`}
         <div class="section-title">自定义 po0 服务器（${custom.length}）</div>
         ${custom.length > 0 && html`<div class="list">${custom.map((s, i) => editing == i
-            ? html`<${NoteEditor} note=${s.note} sub=${`${s.address} · ${s.token}`}
+            ? html`<${NoteEditor} note=${s.note} sub=${`${po0Endpoint(s, s.address)} · ${s.token}`}
                 onSave=${(v) => act({ action: 'note', index: i, note: v })} onCancel=${() => setEditing(-1)} />`
             : html`<div class="item can-wrap">
                 <div class="item__main">
                     ${s.note
-                        ? html`<div class="item__name">${s.note}</div><div class="item__meta mono">${s.address} · ${s.token}</div>`
-                        : html`<div class="item__mono">${s.address}</div><div class="item__meta mono">${s.token}</div>`}
-                    ${st.enabled && html`<${ResultLine} r=${s.result} describe=${po0ResultText} />`}
+                        ? html`<div class="item__name">${s.note}</div><div class="item__meta mono">${po0Endpoint(s, s.address)} · ${s.token}</div>`
+                        : html`<div class="item__mono">${po0Endpoint(s, s.address)}</div><div class="item__meta mono">${s.token}</div>`}
+                    ${st.enabled && html`<${Po0Status} server=${s} />`}
                 </div>
                 <div class="item__actions">
-                    ${st.enabled && html`<${Po0Slots} title=${s.note || s.address} result=${s.result} />`}
+                    ${st.enabled && html`<${Po0Slots} title=${s.note || po0Endpoint(s, s.address)} result=${s.result} />`}
                     <${Button} small onClick=${() => { setError(''); setEditing(i); }}>备注<//>
                     <${Button} small kind="danger" onClick=${() => act({ action: 'remove', index: i })}>删除<//>
                 </div>
             </div>`)}</div>`}
         ${!st.enabled && custom.length > 0 && html`<p class="hint">「po0 加白」关着，这些服务器暂时不上报。</p>`}
         <form class="inline wrap" onSubmit=${(e) => e.preventDefault()}>
-            <input class=${'input is-full' + (bad.address ? ' is-invalid' : '')} placeholder="加白服务器地址：IP 或域名，可带端口" spellcheck="false" autocomplete="off"
-                value=${address} onInput=${(e) => setAddress(e.currentTarget.value)} />
+            <${Segmented} value=${version} onChange=${setVersion} options=${PO0_VERSIONS} />
+            ${version == 'v2'
+                ? html`<input key="serviceId" class=${'input is-full' + (bad.serviceId ? ' is-invalid' : '')} placeholder="serviceId，正整数" spellcheck="false" autocomplete="off"
+                    value=${serviceId} onInput=${input(serviceId, setServiceId)} />`
+                : html`<input key="address" class=${'input is-full' + (bad.address ? ' is-invalid' : '')} placeholder="加白服务器地址：IP 或域名，可带端口" spellcheck="false" autocomplete="off"
+                    value=${address} onInput=${input(address, setAddress)} />`}
             <input class=${'input' + (bad.token ? ' is-invalid' : '')} type="password" placeholder="token，pgnfw_ 开头（可带 @槽位）" autocomplete="new-password"
-                value=${token} onInput=${(e) => setToken(e.currentTarget.value)} />
+                value=${token} onInput=${input(token, setToken)} />
             <input class="input" placeholder="备注（可选）" maxlength="40" autocomplete="off"
                 value=${note} onInput=${(e) => setNote(e.currentTarget.value)} />
             <${Button} kind="primary" onClick=${add}>添加<//>
         </form>
         ${error && html`<p class="error-text">${error}</p>`}
+        ${version == 'v2' && html`<p class="hint">${PO0_V2_HINT}</p>`}
+        <p class="hint">按 po0 后台给的接口版本选：v1 填地址，v2 填 serviceId；也可以直接粘整条上报链接。</p>
         <p class="hint">地址填 po0 的加白服务器地址（IP 或域名，可带端口，如 1.2.3.4 或 fw.example.com:8443），不一定是节点地址；token 在 po0 后台复制。</p>
         ${editingServer && html`<${Po0PanelDialog} server=${editingServer} onSubmit=${submitPanel} onClose=${() => setPanelEditing(null)} />`}
     <//>`;

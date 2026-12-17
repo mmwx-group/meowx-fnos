@@ -169,6 +169,56 @@ export function delayClass(ms) {
     return ms < 200 ? 'is-fast' : ms < 500 ? 'is-mid' : 'is-slow';
 }
 
+// po0 v2 接口的 serviceId：正整数
+export function validServiceId(text) {
+    return /^[0-9]{1,16}$/.test(text) && Number(text) > 0 && Number(text) <= Number.MAX_SAFE_INTEGER;
+}
+
+// 粘进来的整条 po0 上报链接（规格 miaomiaowuC/Design/po0-v2-clients.md）→ { version, address 或 serviceId, token（不带 @槽位）, slot }；
+// 不是链接回 null，是链接但不对回 { error }。v2 只收 https://console.po0.io/…/firewall.php，参数顺序不限、多余的忽略（同 meowx-core 的 po0ParseLink）
+export function parsePo0Link(text) {
+    text = String(text ?? '');
+    text = (text.match(/https?:\/\/\S+/i)?.[0] ?? text).trim();   // 框里原来有字、没全选就粘的也认
+    if (!/\/firewall\.php|\/api\/firewall\//.test(text)) {
+        return null;
+    }
+    let url;
+    try {
+        url = new URL(text);
+    } catch {
+        return { error: '链接不合法' };
+    }
+    const out = {};
+    let token;
+    if (url.pathname.endsWith('/firewall.php')) {
+        if (url.protocol != 'https:' || url.host != 'console.po0.io') {
+            return { error: 'v2 链接只收 https://console.po0.io/ 开头的' };
+        }
+        out.version = 'v2';
+        out.serviceId = (url.searchParams.get('serviceId') ?? '').trim();
+        if (!validServiceId(out.serviceId)) {
+            return { error: '链接里的 serviceId 缺失或不合法' };
+        }
+        token = url.searchParams.get('token');
+    } else {
+        // 主机照原文取（URL 会去掉缺省端口、改写法），规范化在 meowx-core 里做
+        const m = text.match(/^https?:\/\/([^\/?#@]+)\/api\/firewall\/([^\/?#]+)\/add\/?(?:[?#].*)?$/i);
+        if (!m) {
+            return { error: '链接不合法' };
+        }
+        out.version = 'v1';
+        out.address = m[1];
+        token = m[2];
+    }
+    const t = String(token ?? '').trim().match(/^(pgnfw_[A-Za-z0-9_-]{4,200})(?:@([0-9]{1,2}))?$/);
+    out.slot = url.searchParams.get('slot') ?? t?.[2] ?? '';
+    if (!t || !/^[0-9]{0,2}$/.test(out.slot)) {
+        return { error: '链接里的 token 或槽位缺失或不合法' };
+    }
+    out.token = t[1];
+    return out;
+}
+
 // 复制：http 访问 NAS 不是安全上下文，navigator.clipboard 不一定有，退回 execCommand
 export async function copyText(text) {
     try {
