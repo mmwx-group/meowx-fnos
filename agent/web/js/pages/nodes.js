@@ -459,6 +459,15 @@ export function Nodes({ active, go }) {
             setPop(null);
         }
     }, [active, running, status?.core?.started_at]);
+    // 内核刚起来的一两分钟里控制服务在自动测全部节点的延迟（app/latency.go）：隔几秒重取，数字陆续出来
+    useEffect(() => {
+        const until = (status?.core?.started_at ?? 0) * 1000 + 120000;
+        if (!active || !running || Date.now() > until) {
+            return;
+        }
+        const timer = setInterval(() => (Date.now() > until ? clearInterval(timer) : load()), 5000);
+        return () => clearInterval(timer);
+    }, [active, running, status?.core?.started_at]);
     // 固定的入口被自动回退了：重取覆盖表（图钉换回分叉）
     useEffect(() => {
         if (active && running && status?.entry_pin?.seq) {

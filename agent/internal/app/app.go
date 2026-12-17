@@ -320,6 +320,8 @@ func (a *App) applyLocked(ctx context.Context) error {
 	if proxyServersActive(s) {
 		go a.refreshProxyServers(context.Background(), true)
 	}
+	// 节点延迟：内核重启后历史是空的，自动测一次，节点页打开就有数字
+	go a.testLatencyAfterStart(context.Background(), a.Core.Status().StartedAt)
 	return nil
 }
 
