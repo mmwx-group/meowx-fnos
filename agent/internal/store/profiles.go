@@ -351,7 +351,7 @@ func clashShape(data []byte) error {
 	return nil
 }
 
-var linkSchemes = []string{"vmess://", "vless://", "ss://", "ssr://", "trojan://", "hysteria2://", "hy2://", "hysteria://", "tuic://", "anytls://", "wireguard://", "socks://", "snell://"}
+var linkSchemes = []string{"vmess://", "vless://", "ss://", "ssr://", "trojan://", "hysteria2://", "hy2://", "hysteria://", "xwan://", "tuic://", "anytls://", "wireguard://", "socks://", "snell://"}
 
 // looksLikeLinkList：内容是节点分享链接列表，或者整段 base64 解出来是（机场给不认识的客户端的通用格式）
 func looksLikeLinkList(data []byte) bool {
