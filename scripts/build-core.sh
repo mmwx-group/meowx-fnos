@@ -2,7 +2,8 @@
 # 编内核：scripts/build-core.sh <amd64|arm64> <输出路径>
 # meowx-core 按 CORE_REF 拉源码（缓存在 .cache/meowx-core，MEOWX_CACHE 可改；开发时可用 MEOWX_CORE_SRC 指向本地检出），有补丁时打上
 # patches/core/*.patch（-p3），tag 同 OpenWrt 版：喵窝用官方 tailscaled，内核不带 tailscale。
-# 以前的补丁 003–006（喵窝入网、GGY 设置存文件、账户订阅挂在订阅域名上）都已并进 meowx-core，现在没有补丁。
+# 以前的补丁 003–006（喵窝入网、GGY 设置存文件、账户订阅挂在订阅域名上）都已并进 meowx-core。
+# 007 把 Mkcloud 白名单移植到当前固定内核；固定版本自带该命令后即可删除。
 # CORE_REF = meowx-core v0.6.3 = 64582fd（v0.5.7 多了 panel extras 子命令（节点页的三网回程奖牌与解锁结论，按运行配置认节点）；
 # v0.5.8 连主控先试 IPv4，连不上才用 IPv6；v0.5.9 多了 panel local-rules 子命令（本地规则同步到主控）；
 # v0.6.0 多了管理员自选转发链入口：/meowx/entries 的 candidates / pin / probe 接口与固定自动解除的 hook；
@@ -28,7 +29,13 @@ else
     git -C "$SRC" checkout -q --force "$CORE_REF"
 fi
 git -C "$SRC" clean -qfd
-for p in "$ROOT"/patches/core/*.patch; do [ -e "$p" ] || continue; git -C "$SRC" apply -p3 "$p"; done
+for p in "$ROOT"/patches/core/*.patch; do
+    [ -e "$p" ] || continue
+    if [[ "$p" == */007-mkcloud-ip.patch && -f "$SRC/meowx_mkcloud.go" ]]; then
+        continue
+    fi
+    git -C "$SRC" apply -p3 "$p"
+done
 
 VERSION="meowx-fnos-$(git -C "$SRC" rev-parse --short HEAD)"
 (cd "$SRC" && CGO_ENABLED=0 GOOS=linux GOARCH="$GOARCH" go build -trimpath \
