@@ -33,6 +33,10 @@ for p in "$ROOT"/patches/core/*.patch; do
     if [[ "$p" == */008-subscription-device.patch && -f "$SRC/meowx_subscription_device.go" ]]; then
         continue
     fi
+    # A local core override may already include the exact relay-user change.
+    if [[ "$p" == */009-relay-user.patch ]] && git -C "$SRC" apply -p3 --reverse --check "$p" 2>/dev/null; then
+        continue
+    fi
     git -C "$SRC" apply -p3 "$p"
 done
 
