@@ -647,6 +647,63 @@ function AkilePicker({ added, onClose, onAdded }) {
 // AkileCDN 白名单卡（同客户端「AkileCDN 白名单」+「AkileCDN 节点」子页）：开关、API Key（只显示脱敏写法，完整值只在输入框里）、
 // 节点列表与每个节点上一次的结果、「从订阅添加节点」。打开开关、换 Key、开着时添加当场写一次，回包里带着结果；
 // 页面开着、开关开着时每 3 秒刷新一次结果
+function MkcloudCard({ active }) {
+    const [state, setState] = useState({ products: [] });
+    const [error, setError] = useState('');
+    const [id, setId] = useState('');
+    const [key, setKey] = useState('');
+    const [busy, setBusy] = useState(false);
+    const act = async (action, params = {}) => {
+        if (busy) return;
+        setError('');
+        setBusy(true);
+        try {
+            const res = await post('/panel/mkcloud', { action, ...params });
+            setState(res);
+            if (action === 'set') {
+                setKey('');
+                setId('');
+            }
+        } catch (_) {
+            setError('操作失败，请检查产品编号和密钥，确认内核支持 Mkcloud。');
+        } finally {
+            setBusy(false);
+        }
+    };
+    useEffect(() => { if (active) act('status'); }, [active]);
+    const save = () => {
+        let hosting_id = id.trim();
+        if (!/^[1-9][0-9]{0,17}$/.test(hosting_id)) {
+            try {
+                const u = new URL(hosting_id, 'https://www.mkcloud.net/');
+                if (u.origin === 'https://www.mkcloud.net' && u.pathname === '/index.php' &&
+                        u.searchParams.get('m') === 'provincewhitelist') hosting_id = u.searchParams.get('hosting_id');
+            } catch (_) { /* validated below */ }
+        }
+        if (!/^[1-9][0-9]{0,17}$/.test(hosting_id) || !/^pwl_[a-zA-Z0-9_-]{8,256}$/.test(key.trim())) {
+            setError('请填写有效的 hosting_id 和 pwl_ 开头的 API Key。');
+            return;
+        }
+        return act('set', { hosting_id, key: key.trim() });
+    };
+    const toggle = html`<${Switch} label="自动加白" checked=${state.enabled}
+        onChange=${(on) => act(on ? 'enable' : 'disable')} />`;
+    return html`<${Card} title="Mkcloud IP 白名单" actions=${state.products?.length ? toggle : null}
+        desc="开启后，内核运行时每 10 分钟检查直连公网 IPv4，变化时自动添加。添加会切换为 IP 模式，满额时移除最早的规则（含手动添加的网段）。">
+        ${error && html`<p class="error-text">${error}</p>`}
+        <div class="list">${(state.products ?? []).map((p) => html`<div class="item">
+          <div class="item__body"><div class="item__name">产品 #${p.hosting_id}</div>
+            <div class="hint">${p.error || (p.ip ? '已添加 ' + p.ip + (p.removed_ip ? '，已移除 ' + p.removed_ip : '') : '尚未上报')}</div></div>
+          <${Button} onClick=${() => act('remove', { hosting_id: p.hosting_id })}>从本机移除<//></div>`)}</div>
+        <form class="inline" onSubmit=${(e) => e.preventDefault()}>
+          <input class="input" placeholder="hosting_id 或产品 API 地址" value=${id} onInput=${(e) => setId(e.currentTarget.value)} />
+          <input class="input" type="password" autocomplete="new-password" placeholder="API Key（pwl_…）" value=${key} onInput=${(e) => setKey(e.currentTarget.value)} />
+          <${Button} kind="primary" disabled=${busy} onClick=${save}>保存到本机<//>
+          ${state.enabled && html`<${Button} disabled=${busy} onClick=${() => act('report')}>立即加白<//>`}
+        </form>
+    <//>`;
+}
+
 function AkileCard({ active }) {
     const [st, setSt] = useState(null);
     const [error, setError] = useState('');
@@ -763,6 +820,7 @@ export function Extras({ active }) {
         <div class="grid-2">
             <div><${Po0Card} /><${GgyCard} /></div>
             <div><${AkileCard} active=${active} /></div>
+            <div><${MkcloudCard} active=${active} /></div>
         </div>
     </div>`;
 }

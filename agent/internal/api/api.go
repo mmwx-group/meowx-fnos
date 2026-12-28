@@ -82,6 +82,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/panel/po0", s.panelPo0)
 	mux.HandleFunc("POST /api/panel/ggy", s.panelGGY)
 	mux.HandleFunc("POST /api/panel/akile", s.panelAkile)
+	mux.HandleFunc("POST /api/panel/mkcloud", s.panelMkcloud)
 	mux.HandleFunc("GET /api/node-extras", s.nodeExtras)
 
 	mux.HandleFunc("GET /api/local-rules", s.localRules)
@@ -800,6 +801,34 @@ func (s *Server) panelGGY(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.panelRun(w, r, args...)
+}
+
+// Only the hosting ID goes into argv. The key travels over the process's stdin.
+func (s *Server) panelMkcloud(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Action string `json:"action"`
+		ID     string `json:"hosting_id"`
+		Key    string `json:"key"`
+	}
+	if !readJSON(w, r, &body) {
+		return
+	}
+	switch body.Action {
+	case "enable", "disable", "status", "report":
+		s.panelRun(w, r, "mkcloud", body.Action)
+	case "remove":
+		s.panelRun(w, r, "mkcloud", "remove", body.ID)
+	case "set":
+		out, err := s.App.Core.PanelInput(r.Context(), []byte(body.Key), "mkcloud", "set", body.ID)
+		if err != nil {
+			writeErr(w, http.StatusBadGateway, err)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		_, _ = w.Write(out)
+	default:
+		writeErr(w, http.StatusBadRequest, errors.New("未知操作"))
+	}
 }
 
 // POST /api/panel/akile {"action":"status|enable|disable|setkey|clearkey|nodes|rules|add|remove|report","key","port","rule_id","name","label","index"}

@@ -32,6 +32,9 @@ func (p Paths) ConfigPath() string { return filepath.Join(p.HomeDir, "config.yam
 
 // AkileResultPath：AkileCDN 白名单每个节点上一次的结果（OpenWrt 版放内存盘 /var/run/meowx/akile.json）。
 // 控制服务启动时删掉，等同内存盘：重启后显示「还没更新过」、第一轮一定写
+func (p Paths) MkcloudResultPath() string { return filepath.Join(p.Panel, "mkcloud-results.json") }
+func (p Paths) MkcloudStatePath() string  { return filepath.Join(p.Panel, "mkcloud.json") }
+
 func (p Paths) AkileResultPath() string { return filepath.Join(p.Panel, "akile-results.json") }
 
 // AkileStatePath：AkileCDN 白名单的设置（开关、API Key、节点列表；OpenWrt 版存 uci）
@@ -48,6 +51,7 @@ func (p Paths) PanelEnv() []string {
 		"MEOWX_GGY_STATE=" + filepath.Join(p.Panel, "ggy.json"), // 没有 uci，GGY 设置存文件
 		"MEOWX_AKILE_STATE=" + p.AkileStatePath(),               // AkileCDN 白名单同样存文件
 		"MEOWX_AKILE_RESULT=" + p.AkileResultPath(),
+		"MEOWX_MKCLOUD_RESULT=" + p.MkcloudResultPath(),
 		"MEOWX_MESH_OS=" + platform.Current().MeshOS, // 喵窝入网时报给主控的系统 / 客户端（飞牛版 fnos / meowx-fnos）
 		"MEOWX_MESH_CLIENT=" + platform.Current().MeshClient,
 	}

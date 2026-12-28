@@ -92,6 +92,7 @@ func New(version, dataDir, coreBinary, tsBinDir, uiPath string) (*App, error) {
 	seedGeo(a.Core.Paths.HomeDir, log)
 	// AkileCDN 白名单上一次的结果只留到控制服务重启（同 OpenWrt 版的内存盘）：重启后第一轮一定写
 	_ = os.Remove(a.Core.Paths.AkileResultPath())
+	_ = os.Remove(a.Core.Paths.MkcloudResultPath())
 	a.Mesh = &mesh.Manager{
 		Dir: filepath.Join(dataDir, "mesh"), Bin: tsBinDir, Core: a.Core, Log: log, Settings: settings,
 		// 主控 / 中继域名变了：内核在跑就重载，把它们加进 fake-ip-filter（tailscaled 才拿得到真实地址）
@@ -536,7 +537,7 @@ func (a *App) reportDue(now, last time.Time) bool {
 		return false
 	}
 	interval := time.Hour
-	if len(a.po0ReportURLs()) > 0 || a.ggyActive() || a.akileActive() {
+	if len(a.po0ReportURLs()) > 0 || a.ggyActive() || a.akileActive() || a.mkcloudActive() {
 		interval = 10 * time.Minute
 	} else if _, err := os.Stat(filepath.Join(a.Core.Paths.Panel, "panel.json")); err != nil {
 		return false
@@ -569,6 +570,15 @@ func (a *App) akileActive() bool {
 		Nodes   []json.RawMessage `json:"nodes"`
 	}
 	return json.Unmarshal(data, &st) == nil && st.Enabled && st.Key != "" && len(st.Nodes) > 0
+}
+
+func (a *App) mkcloudActive() bool {
+	data, err := os.ReadFile(a.Core.Paths.MkcloudStatePath())
+	var cfg struct {
+		Enabled  bool                       `json:"enabled"`
+		Products map[string]json.RawMessage `json:"products"`
+	}
+	return err == nil && json.Unmarshal(data, &cfg) == nil && cfg.Enabled && len(cfg.Products) > 0
 }
 
 // AkileNodesConfig：「从订阅添加节点」读哪份配置——内核在跑就是运行配置（实际在用的），没在跑就是选中的订阅（下次启动用的）
@@ -607,6 +617,15 @@ func (a *App) panelReport(ctx context.Context, timer bool) {
 	before := fmt.Sprint(a.po0ReportURLs())
 	if _, err := a.Core.Panel(ctx, "report"); err != nil {
 		a.Log.Add("agent", "白名单上报失败："+err.Error())
+	}
+	if a.mkcloudActive() {
+		args := []string{"mkcloud", "report"}
+		if timer {
+			args = append(args, "--timer")
+		}
+		if _, err := a.Core.Panel(ctx, args...); err != nil {
+			a.Log.Add("agent", "Mkcloud 白名单上报失败："+err.Error())
+		}
 	}
 	if a.akileActive() {
 		args := []string{"akile", "report"}
