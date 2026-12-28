@@ -69,6 +69,8 @@ type ProfileStore struct {
 	Validate func(ctx context.Context, yamlData []byte) error
 	// 拉这份订阅时 X-MeowX-Mesh 头的值（"on" / "off"；空 = 不带，别家机场的订阅），见 MeshHeaderValue。nil = 一律不带
 	MeshHeader func(p Profile) string
+	// 仅在下载订阅内容时调用，独立的用量查询地址不获得身份。
+	DeviceFetch func(ctx context.Context, raw, ua, mesh string, push bool) ([]byte, http.Header, bool, error)
 }
 
 func OpenProfiles(dir string) (*ProfileStore, error) {
@@ -267,14 +269,31 @@ func (s *ProfileStore) download(ctx context.Context, p *Profile) error {
 	if s.MeshHeader != nil {
 		mesh = s.MeshHeader(*p)
 	}
-	body, header, err := s.fetch(ctx, p.URL, ua, mesh)
+	protected := false
+	fetch := func(agent string) ([]byte, http.Header, error) {
+		if s.DeviceFetch != nil {
+			push, _ := ctx.Value(pushRefreshKey{}).(bool)
+			body, header, handled, err := s.DeviceFetch(ctx, p.URL, agent, mesh, push)
+			if handled || err != nil {
+				protected = true
+				return body, header, err
+			}
+			if protected {
+				return nil, nil, errors.New("订阅来源已变化，请重新登录")
+			}
+		}
+		return s.fetch(ctx, p.URL, agent, mesh)
+	}
+	body, header, err := fetch(ua)
 	if err != nil {
 		return fmt.Errorf("下载失败：%w", err)
 	}
 	// 用的是缺省（官方）UA、拿到的又不是 Clash 配置：换 clash.meta 再拉一次，拿到 Clash 配置就用它。
 	// 主控订阅认得官方 UA，第一次就是 Clash 配置，不受影响；用户自己填了 UA 的照填的来，不替他换
 	if clashShape(body) != nil && (p.UserAgent == "" || p.UserAgent == "meowx") {
-		if b2, h2, err2 := s.fetch(ctx, p.URL, fallbackUserAgent, mesh); err2 == nil && clashShape(b2) == nil {
+		if b2, h2, err2 := fetch(fallbackUserAgent); err2 != nil && protected {
+			return fmt.Errorf("下载失败：%w", err2)
+		} else if err2 == nil && clashShape(b2) == nil {
 			body, header = b2, h2
 		}
 	}

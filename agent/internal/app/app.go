@@ -103,6 +103,7 @@ func New(version, dataDir, coreBinary, tsBinDir, uiPath string) (*App, error) {
 		},
 	}
 	// 拉登录的主控的订阅时告诉主控白名单直连生效没有（X-MeowX-Mesh，规格 meshnet-whitelist-direct.md §B2）
+	profiles.DeviceFetch = a.Core.FetchDeviceSubscription
 	profiles.MeshHeader = func(p store.Profile) string {
 		return store.MeshHeaderValue(p, a.panelHosts(), a.Mesh.DirectOn())
 	}
@@ -494,6 +495,7 @@ func (a *App) Loop(ctx context.Context) {
 	tick := time.NewTicker(time.Minute)
 	defer tick.Stop()
 	var lastReport time.Time
+	var mkcloudNetwork string
 	for {
 		select {
 		case <-ctx.Done():
@@ -504,9 +506,20 @@ func (a *App) Loop(ctx context.Context) {
 			if a.proxyServersDue(now) {
 				go a.refreshProxyServers(ctx, false)
 			}
+			// 默认路由或地址变化时提前重查公网 IP。接口状态不离开本机。
+			quick := false
+			if a.Core.Status().Running && a.mkcloudActive() {
+				current := outboundNetwork()
+				quick = mkcloudNeedsRetry(mkcloudNetwork, current, a.Core.Paths.MkcloudResultPath())
+				mkcloudNetwork = current
+			} else {
+				mkcloudNetwork = ""
+			}
 			if a.reportDue(now, lastReport) {
 				lastReport = now
 				a.panelReport(ctx, true)
+			} else if quick {
+				a.reportMkcloud(ctx, true)
 			}
 			// 喵窝开着：报路径、报中继、按主控的 desired 开关中继与防火墙（内核 panel mesh tick，规格 mesh-peer-relay.md §5.3）
 			if a.Settings.Get().Mesh.Enabled {
@@ -619,13 +632,7 @@ func (a *App) panelReport(ctx context.Context, timer bool) {
 		a.Log.Add("agent", "白名单上报失败："+err.Error())
 	}
 	if a.mkcloudActive() {
-		args := []string{"mkcloud", "report"}
-		if timer {
-			args = append(args, "--timer")
-		}
-		if _, err := a.Core.Panel(ctx, args...); err != nil {
-			a.Log.Add("agent", "Mkcloud 白名单上报失败："+err.Error())
-		}
+		a.reportMkcloud(ctx, timer)
 	}
 	if a.akileActive() {
 		args := []string{"akile", "report"}
