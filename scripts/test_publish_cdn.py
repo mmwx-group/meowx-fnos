@@ -52,6 +52,12 @@ class PublishCDNTest(unittest.TestCase):
         self.assertEqual(out['updatedAt'], 'now')
         self.assertEqual(manifest['updatedAt'], 'old')  # 不改传进来的
 
+    def test_late_docker_writer_keeps_newer_manifest_time(self):
+        later = '2026-12-28T00:00:01Z'
+        doc = p.merge_manifest({'updatedAt': later}, {'version': '0.3.0'}, '2026-12-28T00:00:00Z', 'docker')
+        self.assertEqual(doc['updatedAt'], later)
+        self.assertEqual(doc['platforms']['docker']['version'], '0.3.0')
+
     def test_merge_refuses_older(self):
         manifest = {'platforms': {'fnos': {'version': '0.2.0'}}}
         with self.assertRaises(SystemExit):
