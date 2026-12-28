@@ -81,6 +81,19 @@ class PublishCDNTest(unittest.TestCase):
         self.assertEqual([f['arch'] for f in e['files']], ['x86_64', 'arm64'])
         self.assertNotIn('image', p.fnos_entry('0.1.9', 'abc1234', [], 'T'))
 
+    def test_repeated_publish_reuses_exact_files_and_refuses_changed_objects(self):
+        for platform, suffix in [('fnos', 'x86.fpk'), ('docker', 'amd64.tar')]:
+            path = self.fpk(f'meowx-{platform}-0.3.0-{suffix}', b'one')
+            item = p.file_entry(path, '0.3.0', platform)
+            entry = p.platform_entry(platform, '0.3.0', 'abc1234', [item], 'first')
+            doc = p.merge_manifest({}, entry, 'first', platform)
+            repeat = {**entry, 'releasedAt': 'later'}
+            self.assertIs(p.merge_manifest(doc, repeat, 'later', platform), doc)
+            path.write_bytes(b'two')
+            for change in [{'core': 'other'}, {'files': [p.file_entry(path, '0.3.0', platform)]}]:
+                with self.assertRaises(SystemExit):
+                    p.merge_manifest(doc, {**repeat, **change}, 'later', platform)
+
     def test_merge_docker_leaves_fnos_alone(self):
         manifest = {'platforms': {'fnos': {'version': '0.2.0'}, 'docker': {'version': '0.1.8'}}}
         out = p.merge_manifest(manifest, {'version': '0.1.9'}, 'now', 'docker')
