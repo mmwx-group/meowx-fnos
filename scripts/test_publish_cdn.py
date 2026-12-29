@@ -52,6 +52,12 @@ class PublishCDNTest(unittest.TestCase):
         self.assertEqual(out['updatedAt'], 'now')
         self.assertEqual(manifest['updatedAt'], 'old')  # 不改传进来的
 
+    def test_late_docker_writer_keeps_newer_manifest_time(self):
+        later = '2026-12-28T00:00:01Z'
+        doc = p.merge_manifest({'updatedAt': later}, {'version': '0.3.0'}, '2026-12-28T00:00:00Z', 'docker')
+        self.assertEqual(doc['updatedAt'], later)
+        self.assertEqual(doc['platforms']['docker']['version'], '0.3.0')
+
     def test_merge_refuses_older(self):
         manifest = {'platforms': {'fnos': {'version': '0.2.0'}}}
         with self.assertRaises(SystemExit):
@@ -74,6 +80,19 @@ class PublishCDNTest(unittest.TestCase):
         self.assertEqual(e['image'], 'ghcr.io/mmwx-group/meowx-docker:0.1.9')
         self.assertEqual([f['arch'] for f in e['files']], ['x86_64', 'arm64'])
         self.assertNotIn('image', p.fnos_entry('0.1.9', 'abc1234', [], 'T'))
+
+    def test_repeated_publish_reuses_exact_files_and_refuses_changed_objects(self):
+        for platform, suffix in [('fnos', 'x86.fpk'), ('docker', 'amd64.tar')]:
+            path = self.fpk(f'meowx-{platform}-0.3.0-{suffix}', b'one')
+            item = p.file_entry(path, '0.3.0', platform)
+            entry = p.platform_entry(platform, '0.3.0', 'abc1234', [item], 'first')
+            doc = p.merge_manifest({}, entry, 'first', platform)
+            repeat = {**entry, 'releasedAt': 'later'}
+            self.assertIs(p.merge_manifest(doc, repeat, 'later', platform), doc)
+            path.write_bytes(b'two')
+            for change in [{'core': 'other'}, {'files': [p.file_entry(path, '0.3.0', platform)]}]:
+                with self.assertRaises(SystemExit):
+                    p.merge_manifest(doc, {**repeat, **change}, 'later', platform)
 
     def test_merge_docker_leaves_fnos_alone(self):
         manifest = {'platforms': {'fnos': {'version': '0.2.0'}, 'docker': {'version': '0.1.8'}}}

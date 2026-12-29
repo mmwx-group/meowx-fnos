@@ -37,9 +37,21 @@ import time
 import urllib.request
 from pathlib import Path
 
+if __package__:
+    from .r2_files import ConditionalFiles
+else:
+    from r2_files import ConditionalFiles
+
+if __package__:
+    from .release_guard import release_entry
+else:
+    from release_guard import release_entry
+
 PUBLIC_BASE = 'https://dl.miaomiaowux.com'
 PREFIX = 'meowx'
 MANIFEST_KEY = f'{PREFIX}/latest.json'
+# 11 个平台独立发布时，最后一方可能连续遇到 10 次 ETag 冲突。
+MANIFEST_ATTEMPTS = 11
 # 每个平台：CDN 目录、文件类型、文件名格式，文件名里的平台写法 → 清单里的架构（按这个顺序排）
 PLATFORMS = {
     'fnos': {
@@ -105,17 +117,31 @@ def fnos_entry(version: str, core: str, files: list[dict], now: str) -> dict:
     return platform_entry('fnos', version, core, files, now)
 
 
-def merge_manifest(manifest: dict, entry: dict, now: str, platform: str = 'fnos') -> dict:
+def merge_manifest(manifest: dict, entry: dict, now: str, platform: str = 'fnos',
+                   original: dict | None = None) -> dict:
     """并进自己那一段；比线上旧的版本拒绝（避免在老提交上手动发布把所有人「更新」回旧版）。"""
     platforms = dict(manifest.get('platforms') or {})
     current = str((platforms.get(platform) or {}).get('version') or '')
     if current and version_key(entry['version']) < version_key(current):
         raise SystemExit(f'{platform}: 线上已是 {current}，不发布更旧的 {entry["version"]}')
-    platforms[platform] = entry
-    return {**manifest, 'platforms': platforms, 'updatedAt': now}
+    prev = platforms.get(platform) or {}
+    updated = release_entry(platform, prev, entry, original)
+    if updated != prev and 'files' in entry:
+        order = list(PLATFORMS[platform]['arches'].values())
+        updated['files'].sort(key=lambda f: order.index(f['arch']))
+    platforms[platform] = updated
+    if platforms == manifest.get('platforms'):
+        return manifest
+    # 上传耗时不同，晚写入的任务可能更早开始。只比较各端约定的 UTC 时间，忽略无效旧值。
+    previous = manifest.get('updatedAt')
+    try:
+        dt.datetime.strptime(previous, '%Y-%m-%dT%H:%M:%SZ')
+    except (TypeError, ValueError):
+        previous = now
+    return {**manifest, 'platforms': platforms, 'updatedAt': max(previous, now)}
 
 
-class R2:
+class R2(ConditionalFiles):
     def __init__(self) -> None:
         missing = [k for k in ('R2_ACCOUNT_ID', 'R2_ACCESS_KEY_ID', 'R2_SECRET_ACCESS_KEY') if not os.environ.get(k)]
         if missing:
@@ -135,38 +161,22 @@ class R2:
     def _aws(self, *args: str) -> subprocess.CompletedProcess:
         return subprocess.run(['aws', '--endpoint-url', self.endpoint, *args], env=self.env, capture_output=True, text=True)
 
-    def upload(self, path: Path, platform: str) -> None:
-        # 带版本号的文件内容不会变：长缓存
-        r = self._aws('s3', 'cp', str(path), f's3://{self.bucket}/{PREFIX}/{platform}/{path.name}',
-                      '--content-type', PLATFORMS[platform]['content_type'],
-                      '--cache-control', 'public, max-age=31536000, immutable')
-        if r.returncode != 0:
-            raise SystemExit(f'上传 {path.name} 失败：{r.stderr.strip()}')
-
     def get_manifest(self) -> tuple[dict, str | None]:
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / 'latest.json'
-            r = self._aws('s3api', 'get-object', '--bucket', self.bucket, '--key', MANIFEST_KEY, str(out))
-            if r.returncode != 0:
-                if 'NoSuchKey' in r.stderr or 'Not Found' in r.stderr:
-                    return {}, None
-                raise SystemExit(f'读取 {MANIFEST_KEY} 失败：{r.stderr.strip()}')
-            etag = json.loads(r.stdout).get('ETag')
-            return json.loads(out.read_text(encoding='utf-8')), etag
+            etag = self.fetch(MANIFEST_KEY, out)
+            if etag is None:
+                return {}, None
+            manifest = json.loads(out.read_bytes())
+            if not isinstance(manifest, dict) or not isinstance(manifest.get('platforms'), dict):
+                raise SystemExit('latest.json 格式无效，停止发布')
+            return manifest, etag
 
     def put_manifest(self, manifest: dict, etag: str | None) -> bool:
-        """条件写：线上被别人改过（ETag 变了）返回 False 让调用方重读重试。"""
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / 'latest.json'
             out.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
-            cond = ['--if-match', etag] if etag else ['--if-none-match', '*']
-            r = self._aws('s3api', 'put-object', '--bucket', self.bucket, '--key', MANIFEST_KEY, '--body', str(out),
-                          '--content-type', 'application/json', '--cache-control', 'no-cache', *cond)
-            if r.returncode == 0:
-                return True
-            if 'PreconditionFailed' in r.stderr or '412' in r.stderr:
-                return False
-            raise SystemExit(f'写 {MANIFEST_KEY} 失败：{r.stderr.strip()}')
+            return self.put_if(MANIFEST_KEY, out, 'application/json', 'no-cache', etag)
 
 
 def _open(url: str, timeout: int):
@@ -216,20 +226,23 @@ def main() -> None:
 
     r2 = R2()
     # 先确认不会把清单改回旧版，再传文件
-    merge_manifest(r2.get_manifest()[0], entry, now, platform)
-    for p in args.files:
-        r2.upload(p, platform)
+    current, _ = r2.get_manifest()
+    merge_manifest(current, entry, now, platform)
+    for p, item in sorted(zip(args.files, files), key=lambda pair: pair[0].name):
+        r2.put_once(f'{PREFIX}/{platform}/{p.name}', p, PLATFORMS[platform]['content_type'],
+                    'public, max-age=31536000, immutable', item['sha256'])
         print(f'已上传 {PREFIX}/{platform}/{p.name}')
     verify_public(files)
-    for attempt in range(6):
+    for attempt in range(1, MANIFEST_ATTEMPTS + 1):
         manifest, etag = r2.get_manifest()
-        manifest = merge_manifest(manifest, entry, now, platform)
-        if r2.put_manifest(manifest, etag):
+        updated = merge_manifest(manifest, entry, now, platform, current)
+        if updated == manifest or r2.put_manifest(updated, etag):
             break
-        print('latest.json 被并发修改，重读重试')
-        time.sleep(2 + attempt * 2)
+        if attempt < MANIFEST_ATTEMPTS:
+            print(f'清单并发冲突（{attempt}/{MANIFEST_ATTEMPTS}），将重读合并')
+            time.sleep(min(2 * attempt, 6))
     else:
-        raise SystemExit('latest.json 多次条件写冲突，放弃')
+        raise SystemExit(f'latest.json 连续 {MANIFEST_ATTEMPTS} 次条件写冲突，停止发布')
     print(f'已更新 {MANIFEST_KEY}：{platform} {args.version}')
 
 
