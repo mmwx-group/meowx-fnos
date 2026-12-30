@@ -7,7 +7,7 @@ set -euo pipefail
 GOARCH="${1:?amd64 | arm64}"
 OUT="${2:?输出路径}"
 CORE_REPO="https://github.com/mmwx-group/meowx-core.git"
-CORE_REF="${CORE_REF:-2cd35c460837d29c7a7505522eaa564467a4bc00}"
+CORE_REF="${CORE_REF:-352808a0e7a2a8b14da1b68f689895a0570aca81}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 REPO="${MEOWX_CORE_SRC:-${MEOWX_CACHE:-$ROOT/.cache}/meowx-core}"
 if [ -z "${MEOWX_CORE_SRC:-}" ]; then
